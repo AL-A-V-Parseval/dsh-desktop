@@ -114,9 +114,11 @@ vi.mock('electron', async () => {
     static getAllWindows() { return fixture.windows.filter(window => !window.destroyed) }
     visible = false
     menuBarVisible = true
+    rendererCrashed = false
     loadedUrls: string[] = []
     webContents = Object.assign(new EventEmitter(), { id: fixture.windows.length + 1,
       mainFrame: { url: '' }, getURL: () => this.webContents.mainFrame.url, setWindowOpenHandler() {}, send: vi.fn(), isDestroyed: () => false,
+      isCrashed: () => this.rendererCrashed,
       setIgnoreMenuShortcuts() {}, isFocused: () => true, executeJavaScript: vi.fn(async () => true) })
     size: { width: number, height: number }
     minSize: { width: number, height: number }
@@ -202,6 +204,8 @@ beforeEach(async () => {
   fixture.locationRoot = mkdtempSync(join(tmpdir(), 'next-location-root-'))
   fixture.applicationMenu = undefined
   fixture.browserLinks = { localUrl: null, lanUrls: [] }; fixture.storedPreferences = {}
+  // These mocks model a graphical session; launchWithoutDisplay clears both display variables.
+  vi.stubEnv('DISPLAY', ':0')
   // A Linux launch without a display restarts itself; a test that reaches it must never replace the test worker.
   process.execve = vi.fn((): never => { throw new Error('process.execve was not expected') })
   fixture.phase = 'ready'
@@ -228,6 +232,7 @@ beforeEach(async () => {
 })
 
 afterEach(() => {
+  vi.unstubAllEnvs()
   process.execve = realExecve
   for (const window of fixture.windows) if (!window.destroyed) window.destroy()
   rmSync(fixture.locationRoot, { recursive: true, force: true })
@@ -1191,8 +1196,6 @@ it.each(['timeout', 'failure'] as const)('still launches a staged update before 
 it('sends an available Linux update to its release page from the tray and Settings instead of downloading it', async () => {
   const home = mkdtempSync(join(tmpdir(), 'next-linux-update-'))
   vi.stubEnv('DSH_DESKTOP_NEXT_HOME', home)
-  // A Linux desktop session: without a display the launch would restart on the headless platform.
-  vi.stubEnv('DISPLAY', ':0')
   const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
   Object.defineProperty(process, 'platform', { ...platform, value: 'linux' })
   let snapshot = { phase: 'current', version: '2.0.21-next', installable: false }
@@ -1531,6 +1534,38 @@ it('boots recovery in the preferred OS language even when the app locale is Engl
     controls.visible = true
     await fixture.handlers.get('dsh-next:command')!(sender, { type: 'quit' })
     await vi.waitFor(() => expect(fixture.close).toHaveBeenCalledOnce())
+  } finally { process.argv.splice(0, process.argv.length, ...argv); vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }) }
+})
+
+it('recreates a crashed recovery window from the tray without sending material IPC to the shell', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'next-recovery-tray-'))
+  vi.stubEnv('DSH_DESKTOP_NEXT_HOME', home)
+  const argv = [...process.argv]
+  process.argv.push('--next-recovery')
+  try {
+    const { nativeTheme } = await import('electron')
+    await import('../src/main.ts')
+    await vi.waitFor(() => expect(fixture.windows).toHaveLength(1))
+    const original = fixture.windows[0]
+    nativeTheme.emit('updated')
+    original.rendererCrashed = true
+    original.webContents.emit('render-process-gone', {}, { reason: 'crashed', exitCode: -2147483645 })
+    expect(fixture.diagnosticAppend).toHaveBeenCalledWith(expect.objectContaining({
+      source: 'renderer', event: 'process-gone',
+      fields: { window: 'shell', reason: 'crashed', exitCode: -2147483645 },
+    }))
+
+    fixture.trays[0].emit('click')
+    expect(original.destroyed).toBe(true)
+    expect(original.webContents.send).not.toHaveBeenCalled()
+    expect(fixture.windows).toHaveLength(2)
+    const replacement = fixture.windows[1]
+    expect(replacement.loadedUrls).toEqual(original.loadedUrls)
+    expect(replacement.options.webPreferences.sandbox).toBe(true)
+    replacement.emit('ready-to-show')
+    expect(replacement.visible).toBe(true)
+    expect(replacement.webContents.send).not.toHaveBeenCalled()
+    expect(fixture.start).not.toHaveBeenCalled()
   } finally { process.argv.splice(0, process.argv.length, ...argv); vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }) }
 })
 
