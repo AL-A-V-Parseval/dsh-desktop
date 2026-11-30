@@ -3,8 +3,9 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, expect, it, vi } from 'vitest'
-import { composeEntries, getDshRuntimeVersion, loadOverlayPatches, loadProfileDirectory, type ProfilePnpmInvocation } from '@deepseek-ai/dsh-app-boot'
-import { ON_DEMAND_BUNDLES, OPTIONAL_BUNDLES } from '../src/upstream-family.ts'
+import { composeEntries, createRuntimeResolution, getDshRuntimeVersion, loadOverlayPatches, loadProfileDirectory, resolveBundleDir, type ProfilePnpmInvocation } from '@deepseek-ai/dsh-app-boot'
+import { ON_DEMAND_BUNDLES } from '@deepseek-ai/dsh-official-bundles'
+import { OPTIONAL_BUNDLES } from '../src/upstream-family.ts'
 import { AA_PACKAGE, COMMUNITY_MARKET_PACKAGE, DSH_MARKET_PACKAGE, loadNextProfile, NEXT_PACKAGE, NextProfiles, OFFICIAL_MARKET_PACKAGE, profileName, readNextProfilePatches, WEB_BUNDLES } from '../src/profiles.ts'
 import { DEFAULT_OFFICIAL_MARKET_INDEX_URL } from '../src/profile-plugin-market.ts'
 import * as privateFiles from '../src/private-files.ts'
@@ -16,6 +17,53 @@ afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: 
 
 it.each(['../outside', 'a/b', 'a\\b', 'node_modules', 'CON', '', 'a'.repeat(65)])('rejects invalid profile name %s', name => {
   expect(() => profileName(name)).toThrow()
+})
+it('ships optional Office and resolves on-demand IM from the active Profile', async () => {
+  const manager = profiles()
+  const profileDir = manager.create('work')
+  const runtime = await createRuntimeResolution({ installAnchor: NEXT_PACKAGE, home: manager.home })
+  const office = '@deepseek-ai/dsh-office-frame-forwarding-bundle'
+  expect(OPTIONAL_BUNDLES).toContain(office)
+  expect(ON_DEMAND_BUNDLES).not.toContain(office)
+  expect(runtime.entries.find(entry => entry.name === office)?.scope).toBe('installation')
+  const name = '@deepseek-ai/dsh-im-bundle'
+  expect(runtime.entries.some(entry => entry.name === name)).toBe(false)
+  expect(() => resolveBundleDir('dsh', name, NEXT_PACKAGE, profileDir)).toThrow()
+  const dir = join(profileDir, 'node_modules', name)
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name }))
+  expect(resolveBundleDir('dsh', name, NEXT_PACKAGE, profileDir)).toBe(dir)
+})
+it('holds IM adapters until both credentials exist, recomputing after edits and respecting explicit switches', () => {
+  const manager = profiles()
+  const dir = manager.create('work')
+  const bundle = '@deepseek-ai/dsh-im-bundle'
+  const pkg = join(dir, 'node_modules', bundle)
+  mkdirSync(pkg, { recursive: true })
+  writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: bundle, dsh: { bundle: { patch: './cordis.patch.yml' } } }))
+  writeFileSync(join(pkg, 'cordis.patch.yml'), JSON.stringify([{ insert: [
+    { id: 'im-feishu', name: '@deepseek-ai/cordis-plugin-im-adapter-lark', config: {
+      appId: { __jsExpr: 'process.env.DSH_FEISHU_APP_ID' }, appSecret: { __jsExpr: 'process.env.DSH_FEISHU_APP_SECRET' },
+    } }, { id: 'im-qq', name: '@deepseek-ai/cordis-plugin-im-adapter-qq', disabled: true },
+  ] }]))
+  const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
+  manifest.dsh.profile.bundles.push(bundle)
+  writeFileSync(join(dir, 'package.json'), JSON.stringify(manifest))
+  const active = (id: string, edits?: ProfileEdits) =>
+    composeEntries([readNextProfilePatches(dir, manager.home, [], edits)]).find(row => row.id === id)?.disabled !== true
+  type ProfileEdits = Parameters<typeof readNextProfilePatches>[3]
+  try {
+    vi.stubEnv('DSH_FEISHU_APP_ID', 'test-app')
+    vi.stubEnv('DSH_FEISHU_APP_SECRET', undefined)
+    expect(active('im-feishu')).toBe(false)
+    const config = { appId: 'test', appSecret: 'test-only' }
+    expect(active('im-feishu', [{ id: 'im-feishu', config }])).toBe(true)
+    vi.stubEnv('DSH_FEISHU_APP_SECRET', 'test-only')
+    expect(active('im-feishu')).toBe(true)
+    expect(active('im-feishu', [{ id: 'im-feishu', disabled: true }])).toBe(false)
+    expect(active('im-qq', [{ id: 'im-qq', disabled: false }])).toBe(false)
+    expect(active('im-qq', [{ id: 'im-qq', config: { appId: 'test', secret: 'test-only' } }])).toBe(false)
+  } finally { vi.unstubAllEnvs() }
 })
 it('starts fresh homes with desktop and preserves an explicitly selected legacy Profile', () => {
   const manager = profiles()
@@ -687,13 +735,14 @@ it('removes official on-demand bundles installed for another DSH release before 
   const dir = manager.ensure('desktop')
   const release = getDshRuntimeVersion()
   const [claude, codex] = ON_DEMAND_BUNDLES as [string, string]
-  // Codex pins an older release; the installed bundle was never placed.
-  saveOnDemand(dir, { [claude]: release, [codex]: '0.2.2-rc.1' }, { [codex]: undefined })
+  // A connector from the old Beta list also needs cleaning when the runtime changes.
+  const connector = '@deepseek-ai/dsh-linear'
+  saveOnDemand(dir, { [claude]: release, [codex]: '0.2.2-rc.1', [connector]: '0.2.3-alpha.2' }, { [codex]: undefined })
   const pnpm = fakePnpm(manager.home)
   const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
   try {
     const profile = loadNextProfile(dir, manager.home, NEXT_PACKAGE, pnpm.invocation)
-    expect(pnpm.calls()).toEqual([{ args: ['--config.offline=true', 'remove', codex], cwd: realpathSync(dir) }])
+    expect(pnpm.calls()).toEqual([{ args: ['--config.offline=true', 'remove', codex, connector], cwd: realpathSync(dir) }])
     const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
     expect(manifest.dependencies).toEqual({ [claude]: release })
     expect(manifest.dsh.profile.bundles).toContain(claude)
@@ -701,7 +750,7 @@ it('removes official on-demand bundles installed for another DSH release before 
     expect(existsSync(join(dir, 'node_modules', codex))).toBe(false)
     expect(profile.layers.map(layer => layer.packageName)).toContain(claude)
     expect(profile.layers.map(layer => layer.packageName)).not.toContain(codex)
-    expect(stderr).toHaveBeenCalledWith(expect.stringContaining(`removed ${codex} from Profile desktop`))
+    expect(stderr).toHaveBeenCalledWith(expect.stringContaining(`removed ${codex}, ${connector} from Profile desktop`))
   } finally { stderr.mockRestore() }
 })
 

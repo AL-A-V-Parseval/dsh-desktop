@@ -24,18 +24,31 @@ test('Office discovery treats a missing ASAR native package as absent, but rejec
     const entry = join(modules, '@deepseek-ai/libreoffice-kit')
     const officeKit = join(modules, '@deepseek-ai/dsh-office-kit')
     const wasm = join(modules, '@deepseek-ai/libreoffice-kit-wasm')
+    const engineVersion = JSON.parse(readFileSync(join(kit, 'package.json'), 'utf8')).version
     mkdirSync(join(entry, 'lib'), { recursive: true })
     mkdirSync(wasm, { recursive: true })
     writeFileSync(join(entry, 'package.json'), readFileSync(join(kit, 'package.json')))
     writeFileSync(join(entry, 'lib/index.js'), readFileSync(join(kit, 'lib/index.js')))
     cpSync(join(workspace, 'node_modules/@deepseek-ai/dsh-office-kit'), officeKit, { recursive: true, dereference: true })
-    writeFileSync(join(wasm, 'package.json'), JSON.stringify({ name: '@deepseek-ai/libreoffice-kit-wasm', version: '0.2.3' }))
-    writeFileSync(join(wasm, 'prebuilds.json'), JSON.stringify({ schemaVersion: 1, version: '0.2.3',
+    writeFileSync(join(wasm, 'package.json'), JSON.stringify({ name: '@deepseek-ai/libreoffice-kit-wasm', version: engineVersion }))
+    writeFileSync(join(wasm, 'prebuilds.json'), JSON.stringify({ schemaVersion: 1, version: engineVersion,
       platform: 'wasm', status: 'built', engine: { kind: 'wasm', programDirectory: '/instdir/program',
         loader: 'loader.cjs', wasm: 'engine.wasm', data: 'engine.data', metadata: 'metadata.json' } }))
     // Discovery checks metadata and file presence only; no engine is executed in this fixture.
     for (const name of ['loader.cjs', 'engine.wasm', 'engine.data', 'metadata.json']) writeFileSync(join(wasm, name), '')
-    symlinkSync(join(workspace, 'node_modules'), join(home, 'node_modules'), 'dir')
+    // Link adapter dependencies, not the workspace's native engine, so the absence case stays isolated.
+    for (const adapter of [entry, officeKit]) {
+      const { dependencies } = JSON.parse(readFileSync(join(adapter, 'package.json'), 'utf8'))
+      for (const name of Object.keys(dependencies)) {
+        if (name === '@deepseek-ai/libreoffice-kit') continue
+        const target = join(home, 'node_modules', name)
+        if (existsSync(target)) continue
+        const source = require.resolve.paths(name).map(dir => join(dir, name)).find(existsSync)
+        assert.ok(source, `Missing fixture dependency ${name}`)
+        mkdirSync(resolve(target, '..'), { recursive: true })
+        symlinkSync(source, target, 'dir')
+      }
+    }
     const runner = join(home, 'check.mjs')
     writeFileSync(runner, `
       import assert from 'node:assert/strict';
@@ -55,7 +68,7 @@ test('Office discovery treats a missing ASAR native package as absent, but rejec
       env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, encoding: 'utf8', timeout: 30_000,
     })
     run('absent')
-    const broken = join(modules, '@deepseek-ai/libreoffice-kit-linux-x64-glibc')
+    const broken = join(modules, `@deepseek-ai/libreoffice-kit-linux-${process.arch}-glibc`)
     mkdirSync(broken)
     writeFileSync(join(broken, 'incomplete.txt'), 'Intentionally missing package.json')
     await createPackage(fixture, archive)

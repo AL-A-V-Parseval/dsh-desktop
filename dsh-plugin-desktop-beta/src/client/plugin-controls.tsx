@@ -21,8 +21,9 @@ import {
   readDshMarketRegion, removeMarketSourcesFromOfficial, resolveActiveMarketSource, toggleMarketEndpointInOfficial,
   type BuiltInMarketKey, type MarketName, type MarketRuntimeState,
 } from './market-toggle.ts'
-import { OFFICIAL_CONNECTORS, OFFICIAL_OAR_SUBAGENTS, OFFICIAL_PLUGIN_INDEX } from '../upstream-family-labels.ts'
+import { BETA_ON_DEMAND, OFFICIAL_OAR_SUBAGENTS, OFFICIAL_PLUGIN_INDEX } from '../upstream-family-labels.ts'
 import type { LaunchPresetBundle } from '../launch-presets.ts'
+import { registerImSettings } from './im-settings.tsx'
 import { registerLaunchPresets } from './launch-presets.tsx'
 
 const REMOTE = '@agents-anywhere/dsh-bridge-next'
@@ -33,12 +34,11 @@ type Translate = (cn: string, en: string) => string
 /** Launch choices of the OAR provider rows, on their configuration pages. */
 const OAR_LAUNCH_PRESETS: LaunchPresetBundle | undefined = OFFICIAL_OAR_SUBAGENTS
 
-/** The group of official plugins upstream ships or publishes without listing, under the Plugins page's Beta plugins. */
+/** The Beta plugins group on the Plugins page includes OAR subagents and the on-demand IM plugin. */
 export const BETA_PLUGINS_GROUP = 'beta'
-/** Its members in page order: the shipped OAR subagents, then the connectors installed on demand. */
 export const BETA_PLUGIN_BUNDLES: readonly string[] = [
   ...OAR_LAUNCH_PRESETS === undefined ? [] : [OAR_LAUNCH_PRESETS.bundle],
-  ...OFFICIAL_CONNECTORS ?? [],
+  ...Object.values(BETA_ON_DEMAND),
 ]
 
 interface BundlesCacheEntry {
@@ -103,6 +103,7 @@ export function registerPluginControls(ctx: Context): void {
       }, ComputerUseActions)
       return () => { group(); actions(); hiddenItem(); item(); for (const off of hidden) off(); dispose() }
     })
+    registerImSettings(inner)
     if (OAR_LAUNCH_PRESETS !== undefined) registerLaunchPresets(inner, OAR_LAUNCH_PRESETS)
   })
 }

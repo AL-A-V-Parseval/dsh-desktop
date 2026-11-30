@@ -35,7 +35,7 @@ runInNewContext(source.replace(/exports\.apply\s*=\s*apply;/,
   window: { __ModuleLoader__: { load: (definition: { factory(require: (name: string) => object): ModelActions }) => {
     const dependencies: Record<string, object> = {
       react: {}, 'react/jsx-runtime': {},
-      '@deepseek-ai/dsh-client-ui-primitives': {}, '@deepseek-ai/dsh-client-store': {},
+      '@deepseek-ai/dsh-client-ui-primitives/client': {}, '@deepseek-ai/dsh-client-store': {},
     }
     actions = definition.factory(name => {
       if (!(name in dependencies)) throw new Error(`Unexpected browser dependency: ${name}`)

@@ -13,10 +13,9 @@ installOfficeEngineResolution(root)
 const require = createRequire(join(root, 'package.json'))
 const { zipSync, strToU8 } = require('fflate')
 const { OfficeKit } = await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-office-kit')).href)
-const { createConverter, resolveEnginePackage } = await OfficeKit.prototype.importKit()
-const { discoverRuntime } = await import(pathToFileURL(require.resolve('@deepseek-ai/libreoffice-kit')).href)
+const { module: { createConverter, discoverRuntime }, resolveEnginePackage } = await OfficeKit.prototype.importKit()
 const runtime = await discoverRuntime({ resolveEnginePackage })
-assert.equal(runtime.backend, 'wasm', 'Linux packages carry the shared WASM Office engine')
+assert.equal(runtime.backend, 'native', 'Linux packages carry the glibc Office engine')
 const home = mkdtempSync(join(tmpdir(), 'dsh-packaged-office-'))
 let converter
 try {
@@ -42,7 +41,7 @@ try {
   }))
   converter = await createConverter({ timeoutMs: 120_000, resolveEnginePackage })
   const result = await converter.render({ inputPath: input, outputPath: output })
-  assert.equal(result.backend, 'wasm')
+  assert.equal(result.backend, 'native')
   assert.equal(result.pageCount, 1)
   const pdf = readFileSync(output)
   assert.equal(pdf.subarray(0, 5).toString(), '%PDF-')
@@ -50,7 +49,7 @@ try {
   const rendered = await converter.renderImages({ inputPath: slides, outputDir: join(home, 'images'), pages: [1] })
   assert.equal(rendered.images.length, 1)
   assert.equal(readFileSync(rendered.images[0].path).subarray(0, 8).toString('hex'), '89504e470d0a1a0a')
-  console.log(`Packaged Office ${runtime.version}: WASM discovery, DOCX-to-PDF and PPTX-to-PNG passed`)
+  console.log(`Packaged Office ${runtime.version}: native discovery, DOCX-to-PDF and PPTX-to-PNG passed`)
 } finally {
   try { if (converter) await converter.dispose() }
   finally { rmSync(home, { recursive: true, force: true }) }
