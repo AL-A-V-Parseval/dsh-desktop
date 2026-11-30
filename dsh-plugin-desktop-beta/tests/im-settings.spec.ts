@@ -1,8 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { resolve } from 'node:path'
-import type { Context } from '@deepseek-ai/cordis'
-import { applyImConfig, installImSettings, readImConfig, readImOptions } from '../src/host/im-settings.ts'
-import { IM_ROWS, IM_SETTINGS_ROUTE } from '../src/im-settings.ts'
+import { Context } from '@deepseek-ai/cordis'
+import { applyImConfig, installImCommandFallback, installImSettings, parseImCommand, readImConfig, readImOptions } from '../src/host/im-settings.ts'
+import { IM_ROWS, IM_SETTINGS_ROUTE, IM_SHARED_SESSION_ROUTE, IM_STATUS_ROUTE } from '../src/im-settings.ts'
 
 afterEach(() => vi.unstubAllEnvs())
 
@@ -101,4 +101,182 @@ it('keeps command admins and empty tool allowlists distinct from inherited defau
   expect(readImOptions('im', reset).options).toEqual({ 'defaultDispatch.delivery': 'followup', 'tools.readOnly': true })
   expect(() => applyImConfig('im', saved, { sources: [], defaultDispatch: null }, changes)).toThrow()
   expect(() => applyImConfig('im', values, values, { 'media.maxItems': 51 })).toThrow()
+})
+
+it('reports archived and stale shared-session state and supports unarchiving and resetting it', async () => {
+  const entry = {
+    options: {
+      id: 'im', name: IM_ROWS.im,
+      config: { sources: [], defaultDispatch: { agentPreset: 'standard', provider: 'p', model: 'm', cwd: resolve('next-cwd') } },
+    },
+  }
+  const routes = new Map<string, (req: Request) => Promise<Response>>()
+  const archived = new Set(['im-gen-0'])
+  const stored = new Map<string, { header: { cwd: string; agentPreset: string } }>([
+    ['im-gen-0', { header: { cwd: resolve('old-cwd'), agentPreset: 'standard' } }],
+  ])
+  let currentId = 'im-gen-0'
+  const reset = vi.fn(async () => {
+    const replaced = currentId
+    currentId = 'im-gen-1'
+    return replaced
+  })
+  const unarchiveSession = vi.fn(async (id: string) => { archived.delete(id) })
+  const services: Record<string, unknown> = {
+    configEditor: { entries: () => [entry], editRow: async () => {} },
+    im: { sessions: { get: (key: string) => key === 'im:dispatcher' ? { sessionId: currentId } : undefined, reset } },
+    workspaceRegistry: { get archivedSessionIds() { return [...archived] }, unarchiveSession },
+    sessionPersistence: { stat: async (id: string) => stored.get(id) },
+    agents: { get: () => undefined },
+  }
+  const inner = {
+    get: (name: string) => services[name],
+    connection: { fetch: { register: (route: { path: string; fetch: (req: Request) => Promise<Response> }) => routes.set(route.path, route.fetch) } },
+  }
+  installImSettings({ inject: (_deps: string[], mount: (c: unknown) => void) => mount(inner) } as unknown as Context)
+  const getIm = () => routes.get(IM_SETTINGS_ROUTE + '/im')!(new Request('http://localhost' + IM_SETTINGS_ROUTE + '/im'))
+  const postSession = (body: unknown, contentType = 'application/json') => routes.get(IM_SHARED_SESSION_ROUTE)!(
+    new Request('http://localhost' + IM_SHARED_SESSION_ROUTE, {
+      method: 'POST', headers: { 'content-type': contentType }, body: JSON.stringify(body),
+    }),
+  )
+
+  const initial = await (await getIm()).json()
+  expect(initial.session).toEqual({
+    sessionId: 'im-gen-0', archived: true, running: false, cwd: resolve('old-cwd'), agentPreset: 'standard',
+  })
+
+  expect((await postSession({ action: 'bad' })).status).toBe(400)
+  expect((await postSession({ action: 'reset' }, 'text/plain')).status).toBe(415)
+
+  const unarchived = await (await postSession({ action: 'unarchive' })).json()
+  expect(unarchiveSession).toHaveBeenCalledWith('im-gen-0')
+  expect(unarchived).toEqual({
+    session: { sessionId: 'im-gen-0', archived: false, running: false, cwd: resolve('old-cwd'), agentPreset: 'standard' },
+  })
+
+  const afterReset = await (await postSession({ action: 'reset' })).json()
+  expect(reset).toHaveBeenCalledWith('im:dispatcher', 'desktop-settings')
+  expect(afterReset).toEqual({ session: null })
+
+  services.im = undefined
+  expect((await postSession({ action: 'reset' })).status).toBe(409)
+})
+
+it('parses paragraph-wrapped IM slash commands and backfills them before prepended im/message listeners', async () => {
+  const p = (...children: unknown[]) => ({ type: 'p', attrs: {}, children })
+  const text = (content: string) => ({ type: 'text', attrs: { content }, children: [] })
+  const at = (id: string, name?: string) => ({ type: 'at', attrs: { id, ...(name ? { name } : {}) }, children: [] })
+  const msg = (...children: unknown[]) => ({ type: 'message', attrs: {}, children })
+  const selfIds = new Set(['bot-self', 'bot-openid'])
+
+  expect(parseImCommand(msg(p(text('/new'))), selfIds)).toEqual({ name: 'new', rawInput: '' })
+  expect(parseImCommand(msg(p(text('  /clear'))), selfIds)).toEqual({ name: 'clear', rawInput: '' })
+  expect(parseImCommand(msg(p(at('bot-openid'), text(' /compact '), at('u1', 'Alice'), text(' now'))), selfIds))
+    .toEqual({ name: 'compact', rawInput: ' @Alice now' })
+  expect(parseImCommand(msg(p(text('/compact line 1')), p(text('line 2'))), selfIds))
+    .toEqual({ name: 'compact', rawInput: ' line 1\nline 2' })
+  expect(parseImCommand(msg(p(text('/Users/xipian/work'))), selfIds)).toBeUndefined()
+  expect(parseImCommand(msg(p(at('other'), text(' /new'))), selfIds)).toBeUndefined()
+  expect(parseImCommand(msg({ type: 'img', attrs: {}, children: [] }, p(text('/new'))), selfIds)).toBeUndefined()
+
+  const ctx = new Context()
+  try {
+    installImCommandFallback(ctx)
+    ctx.provide('im', {})
+    await new Promise<void>(resolve => setImmediate(resolve))
+    const seen: unknown[] = []
+    ctx.on('im/message' as never, ((event: { message: { command?: unknown } }, next: () => Promise<unknown>) => {
+      seen.push(event.message.command)
+      return event.message.command ? Promise.resolve({ kind: 'handled', by: 'session-commands' }) : next()
+    }) as never, { prepend: true })
+
+    const original = { content: msg(p(text('/clear'))), addressed: true }
+    const outcome = await (ctx.waterfall as (...args: unknown[]) => Promise<unknown>)(
+      'im/message',
+      { message: original, bot: { selfId: 'bot-self', unionOpenid: 'bot-openid' } },
+      () => Promise.resolve({ kind: 'handled', by: 'dispatcher' }),
+    )
+    expect(outcome).toEqual({ kind: 'handled', by: 'session-commands' })
+    expect(seen).toEqual([{ name: 'clear', rawInput: '' }])
+    expect((original as { command?: unknown }).command).toBeUndefined()
+
+    const preset = { name: 'status', rawInput: '' }
+    await (ctx.waterfall as (...args: unknown[]) => Promise<unknown>)(
+      'im/message',
+      { message: { content: msg(p(text('/new'))), command: preset }, bot: { selfId: 'bot-self' } },
+      () => Promise.resolve({ kind: 'ignored' }),
+    )
+    expect(seen[1]).toBe(preset)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it('reports bot configuration, enablement and live connection status through the status route', async () => {
+  const entries = [
+    { options: { id: 'im-feishu', name: IM_ROWS['im-feishu'], disabled: false, config: { appId: 'cli_1', appSecret: 'sec-1', platform: 'lark' } } },
+    { options: { id: 'im-qq', name: IM_ROWS['im-qq'], disabled: true, config: { appId: '1903', secret: 'sec-2' } } },
+  ]
+  let liveBots: Array<{ id: string; platform: string; sid: string; status: number }> = [
+    { id: 'lark:cli_1', platform: 'lark', sid: 'lark:cli_1', status: 1 },
+  ]
+  const routes = new Map<string, (req: Request) => Promise<Response>>()
+  const services: Record<string, unknown> = {
+    configEditor: { entries: () => entries, editRow: async () => {} },
+    im: {
+      sessions: { get: () => undefined, reset: async () => undefined },
+      status: () => ({ bots: liveBots }),
+    },
+  }
+  const inner = {
+    get: (name: string) => services[name],
+    connection: { fetch: { register: (route: { path: string; fetch: (req: Request) => Promise<Response> }) => routes.set(route.path, route.fetch) } },
+  }
+  installImSettings({ inject: (_deps: string[], mount: (c: unknown) => void) => mount(inner) } as unknown as Context)
+
+  const readStatus = async () => (await routes.get(IM_STATUS_ROUTE)!(new Request('http://localhost' + IM_STATUS_ROUTE))).json()
+  expect(await readStatus()).toEqual({
+    bots: [
+      { row: 'im-feishu', platform: 'lark', botId: 'lark:cli_1', enabled: true, configured: true, connection: 'online' },
+      { row: 'im-qq', platform: 'qq', botId: 'qq:1903', enabled: false, configured: true, connection: 'disabled' },
+    ],
+  })
+
+  entries[1]!.options.disabled = false
+  liveBots = [
+    { id: 'lark:cli_1', platform: 'lark', sid: 'lark:cli_1', status: 4 },
+    { id: 'qq:1903', platform: 'qq', sid: 'qq:1903', status: 2 },
+  ]
+  expect(await readStatus()).toEqual({
+    bots: [
+      { row: 'im-feishu', platform: 'lark', botId: 'lark:cli_1', enabled: true, configured: true, connection: 'reconnecting' },
+      { row: 'im-qq', platform: 'qq', botId: 'qq:1903', enabled: true, configured: true, connection: 'connecting' },
+    ],
+  })
+
+  liveBots = []
+  expect(await readStatus()).toEqual({
+    bots: [
+      { row: 'im-feishu', platform: 'lark', botId: 'lark:cli_1', enabled: true, configured: true, connection: 'offline' },
+      { row: 'im-qq', platform: 'qq', botId: 'qq:1903', enabled: true, configured: true, connection: 'offline' },
+    ],
+  })
+
+  // Feishu reports platform === 'feishu' even when appId is inherited via env, and falls back to satori.bots.
+  entries[0]!.options.config = { appId: fromEnv, appSecret: fromEnv, platform: 'feishu' } as never
+  vi.stubEnv('DSH_FEISHU_APP_SECRET', 'sec-env')
+  services.im = undefined
+  services.satori = {
+    bots: [
+      { id: 'lark:cli_env', platform: 'feishu', sid: 'feishu:bot', status: 1 },
+      { id: 'qq:1903', platform: 'qq', sid: 'qq:1903', status: 1 },
+    ],
+  }
+  expect(await readStatus()).toEqual({
+    bots: [
+      { row: 'im-feishu', platform: 'feishu', botId: 'lark:cli_env', enabled: true, configured: true, connection: 'online' },
+      { row: 'im-qq', platform: 'qq', botId: 'qq:1903', enabled: true, configured: true, connection: 'online' },
+    ],
+  })
 })
