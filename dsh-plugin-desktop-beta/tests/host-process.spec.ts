@@ -477,6 +477,50 @@ process.stderr.write(report + "[flaky] disposing\\n", () => { process.exitCode =
   })
 })
 
+describe('Anywhere account IPC', () => {
+  const CALLBACK = 'http://127.0.0.1:43123/oauth/callback'
+
+  function hostWithBridge(script: string, bridge: { login: (request: unknown) => void; reveal?: (file: string) => void }) {
+    const runtime = projectWithHost(HTTP_HOST.replace("process.send({ type: 'ready'", `${script}; process.send({ type: 'ready'`))
+    const host = new DesktopHostProcess(process.execPath, runtime, runtime, undefined, process.env, undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, bridge as never)
+    hosts.push(host)
+    return host
+  }
+
+  it('hands sign-in pages and ended attempts to the shell', async () => {
+    const url = 'https://tokens-anywhere.com/oauth/authorize/?state=fixture'
+    const login = vi.fn()
+    const host = hostWithBridge(`process.send({ type: 'anywhere-login', action: 'open', url: '${url}', callback: '${CALLBACK}' }); process.send({ type: 'anywhere-login', action: 'close', focus: false })`,
+      { login, reveal: () => {} })
+    await host.start()
+    expect(login.mock.calls).toEqual([[{ action: 'open', url, callback: CALLBACK }], [{ action: 'close', focus: false }]])
+  })
+
+  it('asks the shell to show the account\'s local files', async () => {
+    const reveal = vi.fn()
+    const host = hostWithBridge("process.send({ type: 'anywhere-reveal', file: 'profile-config' }); process.send({ type: 'anywhere-reveal', file: 'credentials' })",
+      { login: () => {}, reveal })
+    await host.start()
+    expect(reveal.mock.calls).toEqual([['profile-config'], ['credentials']])
+  })
+
+  it.each([
+    [`{ type: 'anywhere-login', action: 'open', url: 'http://tokens-anywhere.com/oauth/authorize/', callback: '${CALLBACK}' }`, 'a plaintext non-loopback page'],
+    [`{ type: 'anywhere-login', action: 'open', url: 'file:///C:/Windows/System32/calc.exe', callback: '${CALLBACK}' }`, 'a local file'],
+    ["{ type: 'anywhere-login', action: 'open', url: 'https://tokens-anywhere.com/' }", 'no callback'],
+    ["{ type: 'anywhere-login', action: 'open', url: 'https://tokens-anywhere.com/', callback: 'https://evil.example/oauth/callback' }", 'a callback off this computer'],
+    ["{ type: 'anywhere-login', action: 'open', url: 'https://tokens-anywhere.com/', callback: 'http://127.0.0.1:43123/other' }", 'a callback on another path'],
+    ["{ type: 'anywhere-login', action: 'close' }", 'a close without a focus decision'],
+    ["{ type: 'anywhere-secret', requestId: 1, action: 'seal', value: 'ta_rt_secret' }", 'removed secret IPC event'],
+    ["{ type: 'anywhere-reveal', file: '/etc/passwd' }", 'a path instead of a known file'],
+  ])('refuses %s (%s)', async (event) => {
+    const host = hostProcess(projectWithHost(`process.send(${event})`))
+    await expect(host.start()).rejects.toThrow('invalid IPC event')
+  })
+})
+
 describe('Host fatal line', () => {
   /** What the DSH runtime's fail-loud handler writes for one fatal process event. */
   function failLoudReport(event: 'unhandledRejection' | 'uncaughtException', error: Error): string {

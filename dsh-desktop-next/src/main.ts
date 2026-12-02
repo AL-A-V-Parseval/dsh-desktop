@@ -56,6 +56,7 @@ import { DesktopBrowserGuests } from './browser-guests.ts'
 import { PlatformLoginWindow } from './platform-login-window.ts'
 import { DesktopPlatformView, platformBounds } from './platform-view.ts'
 import { PLATFORM_IPC } from './platform-ipc.ts'
+import { ANYWHERE_LOGIN_PARTITION, DSH_URL_SCHEME, classifyAnywhereLoginRequest, deliverAnywhereCallback, isAnywhereLoginLink, isLocalSignIn } from './anywhere-login.ts'
 import { NextUpdates } from './updates.ts'
 import { updateDownloadDirectory } from './update-downloads.ts'
 import { isWindowsPortableCopy } from './update-portable.ts'
@@ -117,7 +118,13 @@ app.setPath('userData', normalElectronData)
 // app.exit() before the message loop exits at once; never let the replaced launch own the instance regardless.
 // Without a display, another launch can only ask for the browser link again.
 const ownsInstance = !startupElevation.relaunched
-  && claimDesktopSingleInstance(app, () => { if (displayless) announceWithoutDisplay(true); else openMain() })
+  && claimDesktopSingleInstance(app, (argv) => {
+    if (displayless) announceWithoutDisplay(true)
+    else {
+      openMain()
+      if (argv.some(isAnywhereLoginLink)) openAnywhereLink()
+    }
+  })
 const safeModeRequested = process.argv.includes(SAFE_ARGUMENT)
 const safeElectronData = join(normalElectronData, 'safe-mode')
 if (ownsInstance) {
@@ -173,6 +180,7 @@ let displaylessFailed = false
 let announcedBrowserLink: string | undefined
 let onboardingSurfaceActive = false
 let onboardingComputerUse = false
+let onboardingTokensAnywhere = false
 let relaunch: string[] | undefined
 let installingUpdate = false
 /** Set by quits that must not ask: their own dialog already asked, or the official confirmation already approved them. */
@@ -271,6 +279,7 @@ const runtime = new NextDesktopRuntime({
     if (runtime.backend.state.phase === 'ready') rendererRecovery?.booted()
     native.refresh()
     announceWithoutDisplay()
+    deliverAnywhereLink()
   },
   onRestart: () => run({ type: 'restart' }),
   onTerminal: () => run({ type: 'terminal' }),
@@ -296,6 +305,31 @@ const runtime = new NextDesktopRuntime({
       void shell.openExternal(url).catch(error => runtime.diagnostics.append(String(error), 'warn'))
     } else platformLogin.open(url)
   },
+  anywhere: {
+    login: (request) => {
+      if (quitting || !app.isReady()) return
+      if (request.action === 'close') {
+        anywhereCallback = undefined
+        anywhereLogin.close()
+        if (request.focus && !displayless) openMain()
+        return
+      }
+      if (displayless) {
+        process.stdout.write(`${t('在浏览器中打开以登录', 'Open in a browser to sign in')}: ${request.url}\n`)
+        return
+      }
+      anywhereCallback = request.callback
+      anywhereLocal = isLocalSignIn(request.url)
+      anywhereLogin.open(request.url)
+    },
+    // Shown in the file manager, not opened: the credentials document holds every provider's key.
+    reveal: (file) => {
+      if (quitting || !app.isReady() || displayless) return
+      const path = file === 'credentials' ? join(home, '.credentials.yaml') : join(runtime.profiles.directory(runtime.selected), 'cordis.patch.yml')
+      void access(path).then(() => { shell.showItemInFolder(path) }, () => openPath(dirname(path)))
+        .catch((error: unknown) => { runtime.diagnostics.append(String(error), 'warn') })
+    },
+  },
   onPermission: async (action, permission) => {
     if (quitting) throw new Error('Desktop is shutting down')
     const snapshot = permissions.query(permission)
@@ -314,6 +348,39 @@ const platformLogin = new PlatformLoginWindow({
   parent: () => mainWindow, title: () => t('登录 DeepSeek', 'Sign in to DeepSeek'), dark: () => nativeTheme.shouldUseDarkColors,
   warn: error => runtime.diagnostics.append(String(error), 'warn'),
 })
+/** The Tokens Anywhere attempt the sign-in window serves: its redirect URI, and whether its pages are local. */
+let anywhereCallback: string | undefined
+let anywhereLocal = false
+const anywhereLogin = new PlatformLoginWindow({
+  BrowserWindow, session: partition => session.fromPartition(partition), host: () => runtime.auth,
+  parent: () => mainWindow, title: () => t('登录 Tokens Anywhere', 'Sign in to Tokens Anywhere'), dark: () => nativeTheme.shouldUseDarkColors,
+  warn: error => runtime.diagnostics.append(String(error), 'warn'),
+  partition: ANYWHERE_LOGIN_PARTITION,
+  classify: (url, resourceType) => classifyAnywhereLoginRequest(url, resourceType, anywhereCallback, anywhereLocal),
+  deliver: url => deliverAnywhereCallback(url, anywhereCallback),
+  closedByUser: () => { anywhereCallback = undefined; runtime.anywhereLoginClosed() },
+})
+/** Whether Tokens Anywhere's link opened DSH and the Host has not heard yet: it may still be starting. */
+let anywhereLinkPending = process.argv.some(isAnywhereLoginLink)
+function deliverAnywhereLink(): void {
+  if (!anywhereLinkPending || quitting || displayless || !app.isReady() || runtime.backend.state.phase !== 'ready') return
+  anywhereLinkPending = false
+  openMain()
+  runtime.anywhereLoginRequested()
+}
+function openAnywhereLink(): void {
+  anywhereLinkPending = true
+  deliverAnywhereLink()
+}
+if (ownsInstance) {
+  // macOS declares the scheme in the bundle (build.protocols) and delivers links here, also the one it launched for.
+  app.on('open-url', (event, url) => {
+    event.preventDefault()
+    if (isAnywhereLoginLink(url)) openAnywhereLink()
+  })
+  // A development Electron must not claim the scheme for itself.
+  if (app.isPackaged && process.platform !== 'darwin') app.setAsDefaultProtocolClient(DSH_URL_SCHEME)
+}
 const native = new NativeDesktop({ root, language: () => windowsLanguage, state, window: () => mainWindow,
   show: openMain, run, warn: error => runtime.diagnostics.append(String(error), 'warn'),
   appIcon: (): DesktopAppIcon => runtime.preferences.appIcon, dark: systemDark, packaged: app.isPackaged,
@@ -444,7 +511,7 @@ function state(withLogs = false): DesktopState {
       usingDefaultDirectory, error: String(error), diagnosticsFile, notice: recoveryNotice }
   }
   return { ...runtime.state(), logs: withLogs ? runtime.diagnostics.snapshot() : '', recovery, dataDirectory: { source: dataSource, environmentHome: environmentHome === undefined ? null : resolve(environmentHome) },
-    onboarding, ...(onboarding ? { onboardingComputerUse } : {}), platform: process.platform, version,
+    onboarding, ...(onboarding ? { onboardingComputerUse, onboardingTokensAnywhere } : {}), platform: process.platform, version,
     ...(['darwin', 'win32', 'linux'].includes(process.platform) ? { updates: updates.snapshot() } : {}),
     trayAvailable: native.available, notificationsAvailable: Notification.isSupported() }
 }
@@ -966,10 +1033,11 @@ async function performCommand(input: Record<string, unknown>, type: string, sour
     if (type === 'onboarding-complete' || type === 'onboarding-skip') {
       if (!onboarding || runtime.safeMode || runtime.recoveryMode || input.profile !== runtime.selected) throw new Error('Onboarding is unavailable for this Profile')
       if (type === 'onboarding-complete' && ((input.browserAccess !== undefined && typeof input.browserAccess !== 'boolean')
-        || (input.networkExposure !== undefined && input.networkExposure !== 'loopback' && input.networkExposure !== 'lan'))) throw new Error('Invalid setup choices')
+        || (input.networkExposure !== undefined && input.networkExposure !== 'loopback' && input.networkExposure !== 'lan')
+        || (input.tokensAnywhere !== undefined && typeof input.tokensAnywhere !== 'boolean'))) throw new Error('Invalid setup choices')
       // The Host has not loaded this Profile yet. Commit choices before starting it.
       runtime.profiles.finishOnboarding(runtime.selected, type === 'onboarding-complete'
-        ? { features: input.features, computerUse: input.computerUse } : undefined)
+        ? { features: input.features, computerUse: input.computerUse, ...(typeof input.tokensAnywhere === 'boolean' ? { tokensAnywhere: input.tokensAnywhere } : {}) } : undefined)
       if (type === 'onboarding-complete' && typeof input.browserAccess === 'boolean') {
         runtime.writePreferences({
           ...runtime.preferences,
@@ -1721,7 +1789,10 @@ async function main(): Promise<void> {
     try {
       runtime.profiles.ensure(runtime.selected)
       onboarding = process.argv.includes(ONBOARDING_ARGUMENT) || runtime.profiles.onboardingRequired(runtime.selected)
-      if (onboarding) onboardingComputerUse = runtime.profiles.computerUseEnabled(runtime.selected)
+      if (onboarding) {
+        onboardingComputerUse = runtime.profiles.computerUseEnabled(runtime.selected)
+        onboardingTokensAnywhere = runtime.profiles.tokensAnywhereEnabled(runtime.selected)
+      }
     } catch (error) {
       onboarding = false
       runtime.recoveryMode = true
@@ -1916,6 +1987,7 @@ function shutDown(): void {
   }
   native.close()
   platformLogin.close()
+  anywhereLogin.close()
   const updatesDone = runtime.diagnostics.operation('electron', 'updates.dispose')
   const recoveryDone = runtime.diagnostics.operation('electron', 'recovery.dispose')
   // Clears the Platform page's sign-in before exit or an installer handoff; a failed cleanup is recorded,

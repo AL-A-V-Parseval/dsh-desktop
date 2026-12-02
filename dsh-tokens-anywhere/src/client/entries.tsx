@@ -9,10 +9,11 @@ import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
-import { ANYWHERE_ACCOUNT_ROUTES, type AnywherePlacementState } from '../account.ts'
 import { AnywhereAccountSettings } from './account.tsx'
 import type { ModelSettings } from './models.tsx'
-import { callHost, type AnywherePlacement, type AnywherePlacementView, type WatchRoutes } from './shared.ts'
+import { anywherePlacement, type AnywherePlacement, type WatchRoutes } from './shared.ts'
+
+export { anywherePlacement }
 
 /** The account page's main-column panel and its sidebar entry share this id. */
 export const ANYWHERE_PANEL_ID = 'tokens-anywhere' as MainPanelId
@@ -25,37 +26,12 @@ interface AccountFace {
   placement: AnywherePlacement
 }
 
-/** The placement in the plugin's configuration, read once and written through the Host's placement route. */
-export function anywherePlacement(): AnywherePlacement & { load(): Promise<void> } {
-  let view: AnywherePlacementView | undefined
-  const listeners = new Set<() => void>()
-  const publish = (state: AnywherePlacementState | undefined): void => {
-    if (state === undefined) return
-    view = state
-    for (const listener of [...listeners]) listener()
-  }
-  return {
-    getSnapshot: () => view,
-    subscribe: (listener) => {
-      listeners.add(listener)
-      return () => { listeners.delete(listener) }
-    },
-    load: async () => { publish((await callHost<AnywherePlacementState>(ANYWHERE_ACCOUNT_ROUTES.placement)).result) },
-    set: async (change) => {
-      const reply = await callHost<AnywherePlacementState>(ANYWHERE_ACCOUNT_ROUTES.placement, change)
-      publish(reply.result)
-      if (reply.error !== undefined) throw new Error(reply.error.code)
-    },
-  }
-}
-
-/** The account glyph, sized by its owner: the settings navigation and the left sidebar both draw it. */
+/** The Tokens Anywhere `>_` glyph, sized by its owner: the settings navigation and the left sidebar both draw it. */
 export function AnywhereAccountGlyph({ size }: { size: number; active: boolean }) {
   return (
     <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <circle cx="8" cy="8" r="6.375" stroke="currentColor" strokeWidth="1.25" />
-      <circle cx="8" cy="6.5" r="2.125" stroke="currentColor" strokeWidth="1.25" />
-      <path d="M4.25 12.75c.75-1.5 2.15-2.25 3.75-2.25s3 .75 3.75 2.25" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+      <path d="M3.4 4.1L7.0 7.45L3.4 10.8" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" />
+      <rect x="6.0" y="11.6" width="7.2" height="1.65" rx="0.8" fill="currentColor" />
     </svg>
   )
 }

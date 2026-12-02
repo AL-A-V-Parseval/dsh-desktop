@@ -13,9 +13,10 @@ import type {} from '@deepseek-ai/dsh-client-connection'
 import { credentialKey, credentialRef, type CredentialProvider } from '@deepseek-ai/dsh-credentials'
 import type { SettingsForms } from '@deepseek-ai/dsh-settings'
 import {
-  ANYWHERE_ACCOUNT_ROUTES, ANYWHERE_API_KEY_REF, TOKENS_ANYWHERE_URL_VARIABLE, beijingDates, tokensAnywhereOrigin,
-  type AnywhereAccountSnapshot, type AnywhereCurrency, type AnywhereMoneyDisplay, type AnywhereProblem, type AnywhereSignInPhase,
-  type AnywhereSite, type AnywhereUsageRows,
+  ANYWHERE_ACCOUNT_ROUTES, ANYWHERE_API_KEY_REF, ANYWHERE_EDITIONS, TOKENS_ANYWHERE_ORIGIN, TOKENS_ANYWHERE_ORIGINS,
+  TOKENS_ANYWHERE_URL_VARIABLE, beijingDates, tokensAnywhereOverride,
+  type AnywhereAccountSnapshot, type AnywhereCurrency, type AnywhereEdition, type AnywhereMoneyDisplay, type AnywhereProblem,
+  type AnywhereSignInPhase, type AnywhereSite, type AnywhereUsageRows,
 } from '../account.ts'
 import { AnywhereModels, PI_AI_ENTRY } from './models.ts'
 import type { AnywhereSettings } from './settings.ts'
@@ -50,8 +51,13 @@ interface AccountRecord {
   readonly user: { readonly displayName: string; readonly email: string }
   /** The grant's key; its secret is the API key credential. */
   readonly key: { readonly id: string; readonly prefix: string }
-  /** The refresh token as the OS credential store sealed it; absent where the store is unavailable. */
+  /** The refresh token as the OS credential store sealed it; present when OS sealing succeeded. */
   readonly sealedRefreshToken?: string
+  /**
+   * The refresh token kept in DSH's 0600 credentials document when no OS credential store is available
+   * (official DSH, earlier Desktop shells, or headless hosts). Never stored alongside `sealedRefreshToken`.
+   */
+  readonly refreshToken?: string
   readonly connectedAt: string
   /**
    * The currency the Tokens Anywhere keeps money in, as it said when last asked; a site never changes it, so amounts
@@ -65,11 +71,17 @@ function isAccountRecord(value: unknown): value is AccountRecord {
   return record?.version === 3 && typeof record.origin === 'string' && typeof record.key?.id === 'string'
 }
 
+/** Store the refresh token sealed when the OS store is available, else directly in DSH's 0600 credentials document. */
+function tokenStorage(refreshToken: string, sealed: string | undefined): Pick<AccountRecord, 'sealedRefreshToken' | 'refreshToken'> {
+  return sealed !== undefined ? { sealedRefreshToken: sealed } : { refreshToken }
+}
+
 interface Attempt {
   readonly id: string
   readonly origin: string
   phase: AnywhereSignInPhase
   authorizeUrl?: string
+  openedInWindow?: boolean
   error?: AnywhereProblem
   readonly controller: AbortController
   callback?: LoopbackCallback
@@ -222,21 +234,27 @@ export class AnywhereAccount {
     private readonly credentials: CredentialProvider,
     settings: SettingsForms,
     private readonly shell: AnywhereShell,
-    /** The Tokens Anywhere to sign in to. */
+    /** The default Tokens Anywhere origin, or the sole origin when `singleOrigin` is true. */
     private readonly origin: string,
     private readonly local: LocalFiles = WRITE_ALL,
     private readonly currency: CurrencyChoice = FOLLOW_ACCOUNT,
+    /** Fixed to `origin` alone (development override or tests) rather than offering both production editions. */
+    private readonly singleOrigin = origin !== TOKENS_ANYWHERE_ORIGIN,
   ) {
-    this.models = new AnywhereModels(credentials, settings, () => local.storeKey() && local.writeModels(), () => local.geminiNative())
+    this.models = new AnywhereModels(
+      credentials, settings, () => local.storeKey() && local.writeModels(), () => local.geminiNative(),
+      siteOrigin => this.siteOf(siteOrigin)?.providerNames,
+    )
   }
 
   /** Pick up a stored account: open its refresh token, then check its key, models and balance in the background. */
   async start(): Promise<void> {
-    // What the page says before a sign-in depends on the site: its currency and the providers it serves.
-    void this.readSite(this.origin)
+    // What the page says before a sign-in depends on the site when one origin is fixed.
+    if (this.singleOrigin) void this.readSite(this.origin)
     this.opening = this.openStored()
     const account = await this.opening
     if (account === undefined) return
+    void this.readSite(account.origin)
     this.schedule()
     void this.sync()
     if (!this.sessionEnded) void this.refreshBalance(account)
@@ -245,8 +263,16 @@ export class AnywhereAccount {
   private async openStored(): Promise<AccountRecord | undefined> {
     const account = await this.account()
     if (account === undefined) return undefined
-    const sealed = account.sealedRefreshToken
-    const token = sealed === undefined ? undefined : await this.shell.open(sealed)
+    let token: string | undefined
+    if (account.sealedRefreshToken !== undefined) {
+      token = await this.shell.open(account.sealedRefreshToken)
+    } else if (typeof account.refreshToken === 'string' && account.refreshToken !== '') {
+      token = account.refreshToken
+      const sealed = await this.shell.seal(token)
+      if (sealed !== undefined) {
+        await this.updateAccount(({ refreshToken: _plain, ...rest }) => ({ ...rest, sealedRefreshToken: sealed }))
+      }
+    }
     if (token === undefined) this.sessionEnded = true
     else this.refreshToken = token
     return account
@@ -306,18 +332,21 @@ export class AnywhereAccount {
       && (this.balance === undefined || Date.now() - Date.parse(this.balance.checkedAt) > BALANCE_MAX_AGE_MS)) {
       void this.refreshBalance(account)
     }
-    const origin = account?.origin ?? this.origin
-    // A read that is recent enough is not repeated.
-    void this.readSite(origin)
-    const site = this.siteOf(origin)
     const attempt = this.attempt
+    const origin = account?.origin ?? attempt?.origin ?? this.origin
+    // Read site metadata for a signed-in account or a fixed single origin; in two-edition mode before sign-in, neither site is chosen yet.
+    const siteKnown = account !== undefined || this.singleOrigin
+    if (siteKnown) void this.readSite(origin)
+    const site = siteKnown ? this.siteOf(origin) : undefined
     const catalog = account === undefined ? undefined : await this.models.view()
     return {
       origin,
+      ...(account === undefined && !this.singleOrigin ? { editions: ANYWHERE_EDITIONS } : {}),
       ...(site === undefined ? {} : { site }),
       ...(attempt === undefined ? {} : { attempt: {
         id: attempt.id, phase: attempt.phase,
         ...(attempt.authorizeUrl === undefined ? {} : { authorizeUrl: attempt.authorizeUrl }),
+        ...(attempt.openedInWindow ? { openedInWindow: true } : {}),
         ...(attempt.error === undefined ? {} : { error: attempt.error }),
       } }),
       ...(account === undefined ? {} : { account: {
@@ -338,26 +367,35 @@ export class AnywhereAccount {
         ...(catalog.models === undefined ? {} : { models: catalog.models }),
         ...(catalog.error === undefined ? {} : { modelsError: catalog.error }),
         offered: catalog.offered, custom: catalog.custom, customEdited: catalog.customEdited,
+        ...(catalog.geminiSwitchable === undefined ? {} : { geminiSwitchable: catalog.geminiSwitchable }),
       }),
       ...(account === undefined && this.notice !== undefined ? { notice: this.notice } : {}),
     }
   }
 
-  /** Start a sign-in, or return the one waiting for the browser. */
-  begin(): Promise<{ id: string; authorizeUrl: string }> {
-    return this.serial(() => this.startAttempt())
+  /** Start a sign-in, or return the one waiting for the browser for the same origin. */
+  begin(edition?: AnywhereEdition): Promise<{ id: string; authorizeUrl: string; opened: boolean }> {
+    return this.serial(() => this.startAttempt(edition))
   }
 
-  private async startAttempt(): Promise<{ id: string; authorizeUrl: string }> {
+  private async resolveSignInOrigin(edition?: AnywhereEdition): Promise<string> {
+    if (this.singleOrigin) return this.origin
+    if (edition === 'cn' || edition === 'global') return TOKENS_ANYWHERE_ORIGINS[edition]
+    const existing = await this.account()
+    return existing?.origin ?? this.origin
+  }
+
+  private async startAttempt(edition?: AnywhereEdition): Promise<{ id: string; authorizeUrl: string; opened: boolean }> {
+    const origin = await this.resolveSignInOrigin(edition)
     const current = this.attempt
-    if (current?.phase === 'waiting-browser' && current.authorizeUrl !== undefined && current.callback !== undefined) {
-      // Asking again shows the window again, as the official sign-in does.
-      this.shell.openLogin(current.authorizeUrl, current.callback.redirectUri)
-      return { id: current.id, authorizeUrl: current.authorizeUrl }
+    if (current?.phase === 'waiting-browser' && current.origin === origin && current.authorizeUrl !== undefined && current.callback !== undefined) {
+      // Asking again for the same site shows the window again, as the official sign-in does.
+      const opened = this.shell.openLogin(current.authorizeUrl, current.callback.redirectUri) === true
+      current.openedInWindow = opened
+      return { id: current.id, authorizeUrl: current.authorizeUrl, opened }
     }
     if (current !== undefined && (current.phase === 'exchanging' || current.phase === 'configuring')) throw new AnywhereError('busy')
     this.endAttempt('cancelled')
-    const origin = this.origin
     const attempt: Attempt = { id: randomUUID(), origin, phase: 'waiting-browser', controller: new AbortController() }
     const callback: LoopbackCallback = new LoopbackCallback(`${origin}/oauth/done/`,
       (result): Promise<void> => this.serial(() => this.complete(attempt, callback, result)))
@@ -370,8 +408,9 @@ export class AnywhereAccount {
     attempt.timer.unref()
     this.attempt = attempt
     this.notice = undefined
-    this.shell.openLogin(attempt.authorizeUrl, callback.redirectUri)
-    return { id: attempt.id, authorizeUrl: attempt.authorizeUrl }
+    const opened = this.shell.openLogin(attempt.authorizeUrl, callback.redirectUri) === true
+    attempt.openedInWindow = opened
+    return { id: attempt.id, authorizeUrl: attempt.authorizeUrl, opened }
   }
 
   /** Tokens Anywhere's link opened DSH: sign in from scratch, unless there is a working account already. */
@@ -442,7 +481,7 @@ export class AnywhereAccount {
       const record: AccountRecord = {
         version: 3, origin, user: { displayName: user.displayName || user.loginName, email: user.email },
         key: { id: key.id, prefix: key.prefix },
-        ...(sealed === undefined ? {} : { sealedRefreshToken: sealed }),
+        ...tokenStorage(set.refreshToken, sealed),
         connectedAt: new Date().toISOString(),
         ...(currency === undefined ? {} : { currency }),
       }
@@ -451,7 +490,7 @@ export class AnywhereAccount {
       this.access = { token: set.accessToken, expiresAt: set.expiresAt }
       this.refreshToken = set.refreshToken
       this.sessionEnded = false
-      this.memoryOnly = sealed === undefined
+      this.memoryOnly = false
       this.balance = undefined
       this.balanceError = undefined
       this.localCurrency = undefined
@@ -489,9 +528,11 @@ export class AnywhereAccount {
         this.refreshToken = set.refreshToken
         this.access = { token: set.accessToken, expiresAt: set.expiresAt }
         const sealed = await this.shell.seal(set.refreshToken)
-        this.memoryOnly = sealed === undefined
-        // The old sealed token is spent either way; never leave it to be replayed.
-        await this.updateAccount(({ sealedRefreshToken: _spent, ...rest }) => ({ ...rest, ...(sealed === undefined ? {} : { sealedRefreshToken: sealed }) }))
+        this.memoryOnly = false
+        // The old token (sealed or plain) is spent either way; never leave it to be replayed.
+        await this.updateAccount(({ sealedRefreshToken: _spentSealed, refreshToken: _spentPlain, ...rest }) => ({
+          ...rest, ...tokenStorage(set.refreshToken, sealed),
+        }))
         return set.accessToken
       } catch (error) {
         if (error instanceof TokensGrantError) {
@@ -529,7 +570,10 @@ export class AnywhereAccount {
           // Offline or Tokens Anywhere down: the stored key keeps working.
         }
       }
-      if (secret !== undefined) await this.models.load(account.origin, secret, signal).catch(() => {})
+      if (secret !== undefined) {
+        await this.readSite(account.origin)
+        await this.models.load(account.origin, secret, signal).catch(() => {})
+      }
     }).finally(() => { this.syncing = undefined })
     return this.syncing
   }
@@ -770,13 +814,14 @@ export function installAnywhereAccount(ctx: Context, settings: AnywhereSettings)
   }
   ctx.inject(['connection', 'credentials', 'settings'], (inner) => {
     const override = process.env[TOKENS_ANYWHERE_URL_VARIABLE]
-    const origin = tokensAnywhereOrigin(override)
-    if (override !== undefined && override.trim() !== '' && origin !== override.trim().replace(/\/+$/, '')) {
+    const overridden = tokensAnywhereOverride(override)
+    const origin = overridden ?? TOKENS_ANYWHERE_ORIGIN
+    if (override !== undefined && override.trim() !== '' && overridden === undefined) {
       console.warn(`[tokens-anywhere] ${TOKENS_ANYWHERE_URL_VARIABLE} is not HTTPS or local HTTP; using ${origin}`)
     }
     let account: AnywhereAccount | undefined
     const shell = new AnywhereShell(() => { account?.windowClosed() }, () => { account?.linkOpened() })
-    account = new AnywhereAccount(inner.credentials, inner.settings, shell, origin, local, currency)
+    account = new AnywhereAccount(inner.credentials, inner.settings, shell, origin, local, currency, overridden !== undefined)
     const current = account
     inner.effect(() => () => { current.dispose() }, 'Anywhere account sign-in')
     // The Desktop's service comes and goes with its own generation; the account outlives it.
@@ -809,7 +854,7 @@ export function installAnywhereAccount(ctx: Context, settings: AnywhereSettings)
     }
     const routes: [string, 'GET' | 'POST', (body: Record<string, unknown>, query: URLSearchParams) => Promise<unknown>][] = [
       [ANYWHERE_ACCOUNT_ROUTES.state, 'GET', async () => undefined],
-      [ANYWHERE_ACCOUNT_ROUTES.signIn, 'POST', () => current.begin()],
+      [ANYWHERE_ACCOUNT_ROUTES.signIn, 'POST', body => current.begin(body.edition === 'cn' || body.edition === 'global' ? body.edition : undefined)],
       [ANYWHERE_ACCOUNT_ROUTES.cancel, 'POST', async (body) => { current.cancel(String(body.id ?? '')) }],
       [ANYWHERE_ACCOUNT_ROUTES.signOut, 'POST', () => current.signOut()],
       [ANYWHERE_ACCOUNT_ROUTES.refresh, 'POST', () => current.refresh()],
