@@ -8,9 +8,10 @@
 import { RequestError, type AvailableCommand, type ContentBlock as AcpContent, type PromptResponse, type SessionConfigOption, type SessionUpdate, type ToolCallContent, type Usage } from '@agentclientprotocol/sdk'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {
-  ModelCatalog, ModelSelection, PromptContentPart, SessionAssistantStreamFrame, SessionFollowFrame, SessionPromptRequest,
+  ModelSelection, PromptContentPart, SessionAssistantStreamFrame, SessionFollowFrame, SessionPromptRequest,
   SessionUpdateQueueRequest, SessionWireEvent,
 } from '@deepseek-ai/dsh-api-session-controller'
+import type { ModelCatalog } from '@deepseek-ai/dsh-api-settings-controller'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { randomUUID } from 'node:crypto'
 import { realpath } from 'node:fs/promises'
@@ -1268,7 +1269,7 @@ export class AcpSession implements InteractionTarget {
       case OPTION.model: {
         const found = typeof value === 'string' ? findModel(catalog, value) : undefined
         if (!found) throw invalid('DSH 的模型列表里没有这个模型。')
-        const effort = carriedEffort(found.entry, (await this.currentModel(catalog))?.reasoningEffort)
+        const effort = carriedEffort(found.entry, (await this.currentModel(catalog))?.reasoningEffort, found.provider)
         await this.selectModel({ provider: found.provider, model: found.entry.id, ...(effort ? { reasoningEffort: effort } : {}) })
         break
       }

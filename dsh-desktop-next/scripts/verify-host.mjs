@@ -182,20 +182,31 @@ try {
   const availableBundles = await rpc('listBundles')
   const office = availableBundles.find(row => row.name === '@deepseek-ai/dsh-office-frame-forwarding-bundle')
   assert.ok(office?.official && office.optional && office.availability === 'installation' && !office.enabled && !office.error, JSON.stringify(office))
-  for (const name of ['@deepseek-ai/dsh-im-bundle', '@deepseek-ai/dsh-client-ui-sidechat']) {
-    const bundle = availableBundles.find(row => row.name === name)
-    assert.ok(bundle?.official && !bundle.installed && !bundle.enabled && bundle.availability === 'missing', JSON.stringify(bundle))
-    assert.deepEqual(bundle.installTarget, { spec: `${bundle.name}@${upstreamVersion}`, version: upstreamVersion })
-    assert.ok(bundle.meta?.title?.zh && !bundle.error, JSON.stringify(bundle))
-  }
+  const imBundle = availableBundles.find(row => row.name === '@deepseek-ai/dsh-im-bundle')
+  assert.ok(imBundle?.official && imBundle.optional && imBundle.availability === 'installation' && !imBundle.enabled && !imBundle.error, JSON.stringify(imBundle))
+  const sidechat = availableBundles.find(row => row.name === '@deepseek-ai/dsh-client-ui-sidechat')
+  assert.ok(sidechat?.official && !sidechat.installed && !sidechat.enabled && sidechat.availability === 'missing', JSON.stringify(sidechat))
+  assert.deepEqual(sidechat.installTarget, { spec: `${sidechat.name}@${upstreamVersion}`, version: upstreamVersion })
+  assert.ok(sidechat.meta?.title?.zh && !sidechat.error, JSON.stringify(sidechat))
   const tokensAnywhere = availableBundles.find(row => row.name === '@agents-anywhere/dsh-tokens-anywhere')
-  assert.ok(tokensAnywhere && !tokensAnywhere.official && !tokensAnywhere.installed && !tokensAnywhere.enabled && tokensAnywhere.availability === 'missing',
+  assert.ok(tokensAnywhere && tokensAnywhere.official && tokensAnywhere.optional && !tokensAnywhere.installed && !tokensAnywhere.enabled && !tokensAnywhere.removable && tokensAnywhere.availability === 'installation',
     JSON.stringify(tokensAnywhere))
   assert.equal(tokensAnywhere.error, undefined, JSON.stringify(tokensAnywhere))
   assert.equal(tokensAnywhere.meta?.title?.zh, 'Tokens Anywhere', JSON.stringify(tokensAnywhere))
-  assert.ok(tokensAnywhere.meta?.icon?.startsWith('data:image/svg+xml;base64,'), JSON.stringify(tokensAnywhere))
-  assert.ok(tokensAnywhere.installTarget?.spec.startsWith('link:') && tokensAnywhere.installTarget.spec.endsWith('dsh-tokens-anywhere'),
-    JSON.stringify(tokensAnywhere))
+  assert.ok(tokensAnywhere.rows.length > 0, JSON.stringify(tokensAnywhere))
+  const enabledTokens = await rpc('setBundleEnabled', { name: '@agents-anywhere/dsh-tokens-anywhere', enabled: true })
+  assert.equal(enabledTokens.application, 'applied', JSON.stringify(enabledTokens))
+  assert.equal(manager.features('desktop').tokensAnywhere, true)
+  const tokensPluginRow = (await rpc('listPlugins')).find(row => row.moduleName === '@agents-anywhere/dsh-tokens-anywhere')
+  assert.equal(tokensPluginRow?.enabled, true, JSON.stringify(tokensPluginRow))
+  assert.equal(tokensPluginRow?.fiberPhase, 'active', JSON.stringify(tokensPluginRow))
+  const tokensPage = await fetch(`${origin}/`, { headers: { cookie } })
+  assert.equal(tokensPage.status, 200)
+  assert.ok((await tokensPage.text()).includes('@agents-anywhere/dsh-tokens-anywhere'), 'Tokens Anywhere client must appear in the boot manifest when enabled')
+  const disabledTokens = await rpc('setBundleEnabled', { name: '@agents-anywhere/dsh-tokens-anywhere', enabled: false })
+  assert.equal(disabledTokens.application, 'applied', JSON.stringify(disabledTokens))
+  assert.equal(manager.features('desktop').tokensAnywhere, undefined)
+  assert.equal((await rpc('listPlugins')).some(row => row.moduleName === '@agents-anywhere/dsh-tokens-anywhere' && row.enabled), false)
   const connectorsTab = availableBundles.find(row => row.name === '@deepseek-ai/dsh-client-ui-connectors')
   assert.ok(connectorsTab?.optional && !connectorsTab.error, 'The official Connectors tab must be available')
   for (const name of CONNECTOR_BUNDLES) {
@@ -224,7 +235,7 @@ try {
   // Official packages the installation declares among its optional bundles (Beta's OAR subagents) start switched
   // off, and switching one on starts every row its patch inserts.
   const installation = JSON.parse(readFileSync(NEXT_PACKAGE, 'utf8'))
-  for (const name of [...installation.dsh.optionalBundles.filter(name => name.startsWith('@deepseek-ai/')), '@deepseek-ai/dsh-deepseek-chat-import']) {
+  for (const name of [...installation.dsh.optionalBundles.filter(name => name.startsWith('@deepseek-ai/')), '@deepseek-ai/dsh-client-ui-environment', '@deepseek-ai/dsh-deepseek-chat-import']) {
     const bundle = (await rpc('listBundles')).find(row => row.name === name)
     assert.ok(bundle?.official && bundle.optional && !bundle.enabled && bundle.rows.length > 0, JSON.stringify(bundle))
     assert.equal(bundle.error, undefined, JSON.stringify(bundle))
@@ -236,6 +247,49 @@ try {
       assert.equal(plugin?.fiberPhase, 'active', `${name} row ${row.rowId}: ${JSON.stringify(plugin)}`)
     }
     if (name === '@deepseek-ai/dsh-deepseek-chat-import') assert.ok((await rpc('limits', {}, 'deepseekChatImport')).maxUploadBytes > 0)
+    if (name === '@deepseek-ai/dsh-im-bundle') {
+      const telegramRow = plugins.find(plugin => plugin.moduleName === 'dsh-desktop-next/im-telegram')
+      assert.equal(telegramRow?.fiberPhase, 'active', `desktop-im-telegram row: ${JSON.stringify(telegramRow)}`)
+      const tryCreateTelegram = async () => {
+        const rpcId = crypto.randomUUID()
+        const response = await fetch(`${origin}/api/imConnector/create`, {
+          method: 'POST', headers: { cookie, origin, 'content-type': 'application/json' },
+          body: JSON.stringify({
+            type: 'client-request', rpcId, method: 'imConnector/create',
+            payload: {
+              args: {
+                request: {
+                  platform: 'telegram', label: 'Smoke Telegram', appId: '123456',
+                  secret: JSON.stringify({ apiHash: '0123456789abcdef0123456789abcdef', token: '123456:smoke_token' }),
+                  options: { apiId: 99999 }, enabled: false,
+                  access: { users: ['42'], chats: [], writable: true },
+                },
+              },
+            },
+          }),
+        })
+        return response.json()
+      }
+      let createdReply = await tryCreateTelegram()
+      for (const started = Date.now(); !createdReply.result.ok && createdReply.result.error?.code === 'imConnector/unavailable' && Date.now() - started < 5_000;) {
+        await new Promise(resolve => setTimeout(resolve, 50))
+        createdReply = await tryCreateTelegram()
+      }
+      assert.equal(createdReply.result.ok, true, JSON.stringify(createdReply))
+      const tgBot = createdReply.result.value
+      assert.equal(tgBot.platform, 'telegram')
+      assert.equal(tgBot.appId, '123456')
+      assert.equal(tgBot.options.apiId, 99999)
+      const updatedTg = await rpc('update', {
+        id: tgBot.id,
+        patch: { label: 'Smoke Telegram Renamed', options: { apiId: 99998 }, access: { users: ['42', '99'], chats: [], writable: true } },
+      }, 'imConnector')
+      assert.equal(updatedTg.options.apiId, 99998)
+      assert.deepEqual(updatedTg.access.users, ['42', '99'])
+      await rpc('setSecret', { id: tgBot.id, secret: '123456:rotated_token' }, 'imConnector')
+      await rpc('removeBot', { id: tgBot.id }, 'imConnector')
+      console.log('verify-host: Telegram IM connector platform create/update/setSecret/remove passed')
+    }
     // Rows with launch choices switch through the configuration editor; the shipped choice leaves no Profile override.
     const launchPresets = async (body) => {
       const response = await fetch(`${origin}/api/desktop-next/launch-presets`, body === undefined ? { headers: { cookie, origin } }
@@ -315,10 +369,10 @@ try {
   assert.deepEqual(stateBody.desktopActions, { openTerminal: ['darwin', 'win32'].includes(process.platform) })
   const nativeToken = 'fixture-native-request'
   const call = async (path, body, expected = 200) => {
-    // Match the native session marker, including an absent Origin header.
+    // Match an application request without an Origin header.
     const request = new Request(`dsh-app://app/api/community-market/${path}`, {
       method: body === undefined ? 'GET' : 'POST',
-      headers: { 'content-type': 'application/json', 'x-dsh-desktop-renderer': nativeToken },
+      headers: { 'content-type': 'application/json' },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     })
     const response = await forwardWebRequest(request, origin, cookie, nativeToken)
@@ -332,7 +386,7 @@ try {
   for (const originHeader of [undefined, 'dsh-app://app']) {
     const request = new Request('dsh-app://app/dsh-market/update', {
       method: 'POST', body: JSON.stringify({ name: 'fixture-not-installed' }),
-      headers: { 'content-type': 'application/json', 'x-dsh-desktop-renderer': nativeToken,
+      headers: { 'content-type': 'application/json',
         ...(originHeader ? { origin: originHeader } : {}) },
     })
     const response = await forwardWebRequest(request, origin, cookie, nativeToken)
@@ -451,6 +505,7 @@ try {
   const recoveredHtml = await recoveredPage.text()
   assert.equal(recoveredHtml.includes('dsh-community-market'), false)
   assert.equal(recoveredHtml.includes('@agents-anywhere/dsh-bridge-next'), false)
+  assert.equal(recoveredHtml.includes('@agents-anywhere/dsh-tokens-anywhere'), false)
   assert.ok(recoveredHtml.includes('"id":"dsh-desktop-next"'), 'Recovery must retain basic window controls')
   await stop()
   manager.create('work')
@@ -511,7 +566,7 @@ try {
     'Missing core services must fail startup explicitly instead of showing an empty session list')
   await host.stop()
   host = undefined
-  console.log(`Next Host smoke passed (${process.argv.includes('--electron') ? 'Electron Node mode' : 'Node'}): authenticated ${upstreamVersion} Web, mixed-version Profile isolation, persisted workspace/session reads, translation limits, no Tokens entry, official Connectors tab available and uninstalled connectors absent from the ordinary list, exclusive market selection and independent AA persisted, official row toggles, dshmarket offline install and cross-market toggle and removal through the official manager, official install/remove with a freshly published locked dependency, native dshmarket update origin gate, graceful shutdown, recovery boot, profile switch and a second computer-use registry beside Computer Use (Next).`)
+  console.log(`Next Host smoke passed (${process.argv.includes('--electron') ? 'Electron Node mode' : 'Node'}): authenticated ${upstreamVersion} Web, mixed-version Profile isolation, persisted workspace/session reads, translation limits, opt-in built-in Tokens Anywhere toggle, official Connectors tab available and uninstalled connectors absent from the ordinary list, exclusive market selection and independent AA persisted, official row toggles, dshmarket offline install and cross-market toggle and removal through the official manager, official install/remove with a freshly published locked dependency, native dshmarket update origin gate, graceful shutdown, recovery boot, profile switch and a second computer-use registry beside Computer Use (Next).`)
 } finally {
   await runner?.dispose()
   await host?.stop()

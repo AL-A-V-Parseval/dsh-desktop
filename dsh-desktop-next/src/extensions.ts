@@ -1,9 +1,10 @@
 /** Narrow Host capabilities consumed by the existing plugin markets. */
 import { installComputerUseCommand } from './host/computer-use-command.ts'
-import { installImSettings } from './host/im-settings.ts'
+import { installImCommandFallback } from './host/im-command-fallback.ts'
 import { installLaunchPresets } from './host/launch-presets.ts'
 import { hostLog, installHostLogging } from './host/logging.ts'
-import { TokensAnywhereShell, installTokensAnywhereOnboardingAutoInstall, installTokensAnywhereUninstallCleanup } from './host/tokens-anywhere-shell.ts'
+import { installServiceSettings } from './host/service-settings.ts'
+import { TokensAnywhereShell, installTokensAnywhereUninstallCleanup } from './host/tokens-anywhere-shell.ts'
 import { spawn } from 'node:child_process'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -42,7 +43,6 @@ export function apply(ctx: Context): void {
     ctx.effect(() => () => { tokensAnywhere.dispose() }, 'Next Tokens Anywhere sign-in bridge')
   }
   installTokensAnywhereUninstallCleanup(ctx)
-  installTokensAnywhereOnboardingAutoInstall(ctx)
   const profile = ctx.profileContext
   const invocation = profile.packageManager
   if (!invocation) throw new Error('Next requires its bundled pnpm invocation')
@@ -54,7 +54,8 @@ export function apply(ctx: Context): void {
   // Plugin commands bypass the plugin manager, so failure reports learn of them from this runner.
   ctx.provide('desktopPnpm', recordPluginCommands?.(ctx, runner, hostLog) ?? runner)
   installComputerUseCommand(ctx, profile.dir)
-  installImSettings(ctx)
+  installImCommandFallback(ctx)
+  installServiceSettings(ctx)
   if (OAR_LAUNCH_PRESETS !== undefined) installLaunchPresets(ctx, OAR_LAUNCH_PRESETS)
   if (process.send) ctx.provide('desktopActions', {
     ...(process.platform === 'darwin' || process.platform === 'win32' ? { openTerminal: () => {

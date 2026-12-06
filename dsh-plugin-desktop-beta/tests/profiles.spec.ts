@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, expect, it, vi } from 'vitest'
 import { composeEntries, createRuntimeResolution, getDshRuntimeVersion, loadOverlayPatches, loadProfileDirectory, resolveBundleDir, type ProfilePnpmInvocation } from '@deepseek-ai/dsh-app-boot'
-import { ON_DEMAND_BUNDLES } from '@deepseek-ai/dsh-official-bundles'
+import { OFFICIAL_ON_DEMAND_CATALOG, ON_DEMAND_BUNDLES } from '@deepseek-ai/dsh-official-bundles'
 import { OPTIONAL_BUNDLES } from '../src/upstream-family.ts'
 import { AA_PACKAGE, COMMUNITY_MARKET_PACKAGE, DSH_MARKET_PACKAGE, loadNextProfile, NEXT_PACKAGE, NextProfiles, OFFICIAL_MARKET_PACKAGE, profileName, readNextProfilePatches, WEB_BUNDLES } from '../src/profiles.ts'
 import { DEFAULT_OFFICIAL_MARKET_INDEX_URL } from '../src/profile-plugin-market.ts'
@@ -18,54 +18,28 @@ afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: 
 it.each(['../outside', 'a/b', 'a\\b', 'node_modules', 'CON', '', 'a'.repeat(65)])('rejects invalid profile name %s', name => {
   expect(() => profileName(name)).toThrow()
 })
-it('ships optional Office and resolves on-demand IM and sidechat from the active Profile', async () => {
+it('ships optional Office and IM and resolves on-demand sidechat from the active Profile', async () => {
   const manager = profiles()
   const profileDir = manager.create('work')
   const runtime = await createRuntimeResolution({ installAnchor: NEXT_PACKAGE, home: manager.home })
   const office = '@deepseek-ai/dsh-office-frame-forwarding-bundle'
+  const im = '@deepseek-ai/dsh-im-bundle'
   expect(OPTIONAL_BUNDLES).toContain(office)
   expect(ON_DEMAND_BUNDLES).not.toContain(office)
+  expect(ON_DEMAND_BUNDLES).not.toContain(im)
   expect(runtime.entries.find(entry => entry.name === office)?.scope).toBe('installation')
-  for (const name of ['@deepseek-ai/dsh-im-bundle', '@deepseek-ai/dsh-client-ui-sidechat']) {
-    expect(ON_DEMAND_BUNDLES).toContain(name)
-    expect(runtime.entries.some(entry => entry.name === name)).toBe(false)
-    expect(() => resolveBundleDir('dsh', name, NEXT_PACKAGE, profileDir)).toThrow()
-    const dir = join(profileDir, 'node_modules', name)
-    mkdirSync(dir, { recursive: true })
-    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name }))
-    expect(resolveBundleDir('dsh', name, NEXT_PACKAGE, profileDir)).toBe(dir)
-  }
-})
-it('holds IM adapters until both credentials exist, recomputing after edits and respecting explicit switches', () => {
-  const manager = profiles()
-  const dir = manager.create('work')
-  const bundle = '@deepseek-ai/dsh-im-bundle'
-  const pkg = join(dir, 'node_modules', bundle)
-  mkdirSync(pkg, { recursive: true })
-  writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: bundle, dsh: { bundle: { patch: './cordis.patch.yml' } } }))
-  writeFileSync(join(pkg, 'cordis.patch.yml'), JSON.stringify([{ insert: [
-    { id: 'im-feishu', name: '@deepseek-ai/cordis-plugin-im-adapter-lark', config: {
-      appId: { __jsExpr: 'process.env.DSH_FEISHU_APP_ID' }, appSecret: { __jsExpr: 'process.env.DSH_FEISHU_APP_SECRET' },
-    } }, { id: 'im-qq', name: '@deepseek-ai/cordis-plugin-im-adapter-qq', disabled: true },
-  ] }]))
-  const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
-  manifest.dsh.profile.bundles.push(bundle)
-  writeFileSync(join(dir, 'package.json'), JSON.stringify(manifest))
-  const active = (id: string, edits?: ProfileEdits) =>
-    composeEntries([readNextProfilePatches(dir, manager.home, [], edits)]).find(row => row.id === id)?.disabled !== true
-  type ProfileEdits = Parameters<typeof readNextProfilePatches>[3]
-  try {
-    vi.stubEnv('DSH_FEISHU_APP_ID', 'test-app')
-    vi.stubEnv('DSH_FEISHU_APP_SECRET', undefined)
-    expect(active('im-feishu')).toBe(false)
-    const config = { appId: 'test', appSecret: 'test-only' }
-    expect(active('im-feishu', [{ id: 'im-feishu', config }])).toBe(true)
-    vi.stubEnv('DSH_FEISHU_APP_SECRET', 'test-only')
-    expect(active('im-feishu')).toBe(true)
-    expect(active('im-feishu', [{ id: 'im-feishu', disabled: true }])).toBe(false)
-    expect(active('im-qq', [{ id: 'im-qq', disabled: false }])).toBe(false)
-    expect(active('im-qq', [{ id: 'im-qq', config: { appId: 'test', secret: 'test-only' } }])).toBe(false)
-  } finally { vi.unstubAllEnvs() }
+  expect(runtime.entries.find(entry => entry.name === im)?.scope).toBe('installation')
+  expect(OFFICIAL_ON_DEMAND_CATALOG.some(entry => entry.packageName === im)).toBe(false)
+  const sidechat = '@deepseek-ai/dsh-client-ui-sidechat'
+  expect(ON_DEMAND_BUNDLES).toContain(sidechat)
+  expect(runtime.entries.some(entry => entry.name === sidechat)).toBe(false)
+  expect(() => resolveBundleDir('dsh', sidechat, NEXT_PACKAGE, profileDir)).toThrow()
+  const dir = join(profileDir, 'node_modules', sidechat)
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: sidechat }))
+  expect(resolveBundleDir('dsh', sidechat, NEXT_PACKAGE, profileDir)).toBe(dir)
+  const sidechatEntry = OFFICIAL_ON_DEMAND_CATALOG.find(entry => entry.packageName === sidechat)
+  expect(sidechatEntry?.meta.title.zh).toBeTruthy()
 })
 it('starts fresh homes with desktop and preserves an explicitly selected legacy Profile', () => {
   const manager = profiles()
@@ -768,6 +742,26 @@ it('leaves on-demand bundles of this DSH release alone and runs no pnpm', () => 
   loadNextProfile(dir, manager.home, NEXT_PACKAGE, pnpm.invocation)
   expect(pnpm.calls()).toEqual([])
   expect(readFileSync(join(dir, 'package.json'), 'utf8')).toBe(before)
+})
+
+it('migrates a Profile-installed IM bundle to Desktop’s bundled copy while preserving enablement', () => {
+  const manager = profiles()
+  const dir = manager.ensure('desktop')
+  const release = getDshRuntimeVersion()
+  const im = '@deepseek-ai/dsh-im-bundle'
+  saveOnDemand(dir, { [im]: release })
+  const pnpm = fakePnpm(manager.home)
+  const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+  try {
+    const profile = loadNextProfile(dir, manager.home, NEXT_PACKAGE, pnpm.invocation)
+    expect(pnpm.calls()).toEqual([{ args: ['--config.offline=true', 'remove', im], cwd: realpathSync(dir) }])
+    const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
+    expect(manifest.dependencies).toEqual({})
+    expect(manifest.dsh.profile.bundles).toContain(im)
+    expect(existsSync(join(dir, 'node_modules', im))).toBe(false)
+    expect(profile.layers.map(layer => layer.packageName)).toContain(im)
+    expect(stderr).toHaveBeenCalledWith(expect.stringContaining(`removed ${im} from Profile desktop`))
+  } finally { stderr.mockRestore() }
 })
 
 it('still loads the Profile when pnpm cannot remove on-demand bundles of another DSH release', () => {

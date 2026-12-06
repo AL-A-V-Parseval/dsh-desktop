@@ -3,30 +3,39 @@ import { installDesktopShortcuts } from './keyboard.ts'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { readFileSync, rmSync } from 'node:fs'
-import { access, writeFile } from 'node:fs/promises'
+import { access, unlink, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { freemem, totalmem } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { app, BrowserWindow, clipboard, crashReporter, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, Notification, powerMonitor, protocol, safeStorage, screen, session, shell, type IpcMainInvokeEvent, type MenuItemConstructorOptions, type OpenDialogOptions } from 'electron'
-import { appRequestHeaders, forwardWebRequest, serveWebDocument } from './web-document.ts'
-import { installAppDownloads } from './app-downloads.ts'
+import { forwardWebRequest, serveWebDocument, type LoadingTheme } from './web-document.ts'
 import { installDesktopFileDrag, installFileActions } from './upstream-family.ts'
 import { claimDesktopSingleInstance } from './single-instance.ts'
 import { NEXT_PACKAGE, NextProfiles, parseFeatures, profileName } from './profiles.ts'
-import { APP_URL, IPC, SHELL_URL } from './ipc.ts'
+import { APP_URL, IPC, SHELL_PARTITION, SHELL_URL } from './ipc.ts'
 import { clientDiagnosticRecord, parseClientDiagnostic } from './client-diagnostic.ts'
 import { WINDOWS_TITLEBAR_HEIGHT } from './windows-layout.ts'
 import { preferredDesktopLocale, resolveDesktopLocale } from './menu-locale.ts'
 import { NativeLocaleStore } from './native-locale.ts'
+import { NativeThemeStore, isEffectiveDark, isThemeSource, resolveLoadingTheme, safeNativeThemeDark, type ThemeSource } from './native-theme.ts'
 import { createDesktopSharedTextures } from '#desktop-textures/main'
 import { unpackedPath } from './asar-archive-policy.ts'
 import { NextDesktopRuntime } from './desktop-runtime.ts'
+import type { DesktopHotReloadResult } from './host-process.ts'
 import { probeSystemProxy, type DesktopSystemProxyProbe } from './system-proxy.ts'
 import { readSystemProxyConfiguration } from './system-proxy-configuration.ts'
 import { resolveDesktopShellEnvironment, type DesktopShellEnvironmentResolution } from './shell-environment.ts'
 import { ensureUtf8Locale } from './shell-locale.ts'
 import type { DesktopAppIcon } from './app-icon.ts'
 import { DEFAULT_PROFILE, NATIVE_ACCESS_HEADER, type DesktopCommand, type DesktopPreferences, type DesktopState, type DesktopSettingsPage, type DiagnosticLevel } from './desktop-contract.ts'
+import {
+  parseServiceSettingsCommand,
+  type ServiceSettingsCaExport,
+  type ServiceSettingsCommandResult,
+  type ServiceSettingsDiagnosticsExport,
+  type ServiceSettingsHostAction,
+  type ServiceSettingsSnapshot,
+} from './service-settings-contract.ts'
 import { portsChanged, parsePreferences } from './desktop-preferences.ts'
 import { hostStartupLimitTitle, hostStartupTimeoutFromId, hostStartupTimeoutLabel } from './host-startup-limit.ts'
 import { NativeDesktop, appWindowIcon, applyWindowMaterial, refreshApplicationMenu } from './native-desktop.ts'
@@ -138,6 +147,7 @@ if (ownsInstance) {
 }
 const electronData = ownsInstance && safeModeRequested ? safeElectronData : normalElectronData
 const nativeLocale = new NativeLocaleStore(safeModeRequested ? electronData : home)
+const nativeThemeStore = new NativeThemeStore(safeModeRequested ? electronData : home)
 const mainWindowState = new FileMainWindowStateStore(safeModeRequested ? electronData : home)
 app.setPath('userData', electronData)
 app.setPath('sessionData', electronData)
@@ -171,6 +181,8 @@ let diagnosticsFile: string | undefined
 let recoveryNotice: NonNullable<DesktopState['recovery']>['notice']
 let recoveryStopping: Promise<void> | undefined
 let recoveryRequest: Promise<boolean | void> | undefined
+/** Short delay so browser-initiated restarts reply over IPC/HTTP before the Host stops. */
+let deferredServiceRestart: ReturnType<typeof setTimeout> | undefined
 let pendingSettings: DesktopSettingsPage | undefined
 let quitting = false
 let onboarding = false
@@ -180,7 +192,6 @@ let displaylessFailed = false
 let announcedBrowserLink: string | undefined
 let onboardingSurfaceActive = false
 let onboardingComputerUse = false
-let onboardingTokensAnywhere = false
 let relaunch: string[] | undefined
 let installingUpdate = false
 /** Set by quits that must not ask: their own dialog already asked, or the official confirmation already approved them. */
@@ -196,6 +207,8 @@ let confirmingDataDirectory = false
 let systemProxy: DesktopSystemProxyProbe = {}
 let hostEnvironmentReady: Promise<void> | undefined
 let windowsLanguage = 'en'
+let liveThemeSource: { readonly profile: string; readonly source: ThemeSource } | undefined
+let nativeThemeSynced = true
 const require = createRequire(NEXT_PACKAGE)
 const webRoot = dirname(require.resolve('@deepseek-ai/dsh-web-frontend/dist/index.html'))
 const manifest = JSON.parse(readFileSync(NEXT_PACKAGE, 'utf8')) as { version: string; desktopName?: string }
@@ -341,11 +354,12 @@ const runtime = new NextDesktopRuntime({
     }
     return snapshot
   },
+  onServiceSettings: request => handleServiceSettings(request),
 })
 if (ownsInstance) runtime.diagnostics.crashDumps = crashDumps
 const platformLogin = new PlatformLoginWindow({
   BrowserWindow, session: partition => session.fromPartition(partition), host: () => runtime.auth,
-  parent: () => mainWindow, title: () => t('登录 DeepSeek', 'Sign in to DeepSeek'), dark: () => nativeTheme.shouldUseDarkColors,
+  parent: () => mainWindow, title: () => t('登录 DeepSeek', 'Sign in to DeepSeek'), dark: () => currentThemeDark(),
   warn: error => runtime.diagnostics.append(String(error), 'warn'),
 })
 /** The Tokens Anywhere attempt the sign-in window serves: its redirect URI, and whether its pages are local. */
@@ -353,7 +367,7 @@ let anywhereCallback: string | undefined
 let anywhereLocal = false
 const anywhereLogin = new PlatformLoginWindow({
   BrowserWindow, session: partition => session.fromPartition(partition), host: () => runtime.auth,
-  parent: () => mainWindow, title: () => t('登录 Tokens Anywhere', 'Sign in to Tokens Anywhere'), dark: () => nativeTheme.shouldUseDarkColors,
+  parent: () => mainWindow, title: () => t('登录 Tokens Anywhere', 'Sign in to Tokens Anywhere'), dark: () => currentThemeDark(),
   warn: error => runtime.diagnostics.append(String(error), 'warn'),
   partition: ANYWHERE_LOGIN_PARTITION,
   classify: (url, resourceType) => classifyAnywhereLoginRequest(url, resourceType, anywhereCallback, anywhereLocal),
@@ -445,8 +459,44 @@ const updates = new NextUpdates({ version, platform: process.platform, packaged:
  * follows is dark, which is the system's unless the app has a theme of its own. macOS needs no help.
  */
 function systemDark(): boolean {
-  if (process.platform === 'win32') return nativeTheme.shouldUseDarkColorsForSystemIntegratedUI
-  return process.platform === 'linux' && nativeTheme.shouldUseDarkColors
+  try {
+    if (process.platform === 'win32') return nativeTheme.shouldUseDarkColorsForSystemIntegratedUI === true
+    return process.platform === 'linux' && safeNativeThemeDark(nativeTheme)
+  } catch {
+    return false
+  }
+}
+
+function currentThemeSource(): ThemeSource {
+  if (liveThemeSource?.profile === runtime.selected) return liveThemeSource.source
+  if (runtime.safeMode) return 'system'
+  return nativeThemeStore.resolve(runtime.selected)
+}
+
+function applyNativeThemeSource(source: ThemeSource): boolean {
+  try {
+    nativeTheme.themeSource = source
+    nativeThemeSynced = true
+    return true
+  } catch (error) {
+    nativeThemeSynced = false
+    runtime.diagnostics.append(`failed to apply native theme ${source}: ${error instanceof Error ? error.message : String(error)}`, 'warn')
+    return false
+  }
+}
+
+function syncStartupTheme(): ThemeSource {
+  const source = currentThemeSource()
+  applyNativeThemeSource(source)
+  return source
+}
+
+function currentLoadingTheme(): LoadingTheme {
+  return resolveLoadingTheme(currentThemeSource(), nativeTheme, nativeThemeSynced)
+}
+
+function currentThemeDark(): boolean {
+  return isEffectiveDark(currentThemeSource(), nativeTheme)
 }
 
 /**
@@ -511,7 +561,7 @@ function state(withLogs = false): DesktopState {
       usingDefaultDirectory, error: String(error), diagnosticsFile, notice: recoveryNotice }
   }
   return { ...runtime.state(), logs: withLogs ? runtime.diagnostics.snapshot() : '', recovery, dataDirectory: { source: dataSource, environmentHome: environmentHome === undefined ? null : resolve(environmentHome) },
-    onboarding, ...(onboarding ? { onboardingComputerUse, onboardingTokensAnywhere } : {}), platform: process.platform, version,
+    onboarding, ...(onboarding ? { onboardingComputerUse } : {}), platform: process.platform, version,
     ...(['darwin', 'win32', 'linux'].includes(process.platform) ? { updates: updates.snapshot() } : {}),
     trayAvailable: native.available, notificationsAvailable: Notification.isSupported() }
 }
@@ -534,7 +584,7 @@ function assertDesktopSender(event: Pick<IpcMainInvokeEvent, 'sender' | 'senderF
  */
 function platformLoginUrl(authorizeUrl: string): string {
   const url = new URL(authorizeUrl)
-  url.searchParams.set('theme', nativeTheme.shouldUseDarkColors ? 'dark' : 'light')
+  url.searchParams.set('theme', currentThemeDark() ? 'dark' : 'light')
   return url.href
 }
 const windowHide = new WindowHideController()
@@ -546,8 +596,9 @@ function show(window: BrowserWindow): void {
 }
 
 function updateWindowMaterials(preferences: DesktopPreferences): void {
+  const dark = currentThemeDark()
   for (const window of [mainWindow, shellWindow]) {
-    if (window && !window.isDestroyed()) applyWindowMaterial(window, preferences)
+    if (window && !window.isDestroyed()) applyWindowMaterial(window, preferences, dark)
   }
   // Only the application preload listens for material changes. It reads the current value on load.
   const contents = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : undefined
@@ -609,6 +660,7 @@ function scheduleMainWindowState(window: BrowserWindow): void {
 function createWindow(preload: string, primary = false): BrowserWindow {
   const restored = primary ? restoreMainWindowState() : undefined
   if (primary) settledMainWindowState = restored
+  const dark = currentThemeDark()
   const window = new BrowserWindow({ width: MAIN_WINDOW_WIDTH, height: MAIN_WINDOW_HEIGHT, minWidth: MAIN_WINDOW_MIN_WIDTH, minHeight: MAIN_WINDOW_MIN_HEIGHT,
     ...(restored?.bounds ?? {}),
     show: false, title: 'DSH NEXT',
@@ -617,19 +669,26 @@ function createWindow(preload: string, primary = false): BrowserWindow {
     ...(process.platform === 'linux' ? { autoHideMenuBar: true } : {}),
     ...(process.platform === 'win32' && primary ? {
       // Match the official initial canvas before the renderer paints its theme.
-      backgroundColor: nativeTheme.shouldUseDarkColors ? '#1b1b1c' : '#f9fafb',
+      backgroundColor: dark ? '#1b1b1c' : '#f9fafb',
       titleBarStyle: 'hidden' as const,
       titleBarOverlay: { height: WINDOWS_TITLEBAR_HEIGHT, color: WINDOWS_CAPTION_FILL,
-        symbolColor: nativeTheme.shouldUseDarkColors ? '#f9fafb' : '#0f1115' },
+        symbolColor: dark ? '#f9fafb' : '#0f1115' },
     } : {}),
     ...(process.platform === 'darwin' ? {
       ...(primary ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 16, y: 18 } } : {}),
       vibrancy: runtime.preferences.macosMaterial === 'transparent' ? 'sidebar' as const : undefined,
       visualEffectState: 'active' as const, backgroundColor: '#00000000',
+      // A click on an inactive window also reaches the page, so one click both activates and acts.
+      acceptFirstMouse: true,
     } : {}),
     // `webviewTag` only on the application document: every attachment is still refused unless
     // `DesktopBrowserGuests` issued the lease, and the guest itself never gets the tag.
-    webPreferences: { preload: join(root, 'lib', preload), contextIsolation: true, sandbox: true, nodeIntegration: false, webviewTag: primary },
+    // Auxiliary shell windows run in their own partition so only the main application window shares defaultSession.
+    webPreferences: {
+      preload: join(root, 'lib', preload),
+      ...(!primary ? { partition: SHELL_PARTITION } : {}),
+      contextIsolation: true, sandbox: true, nodeIntegration: false, webviewTag: primary,
+    },
   })
   // Keep the primitive ID: late console events can arrive after the native window is destroyed.
   const consoleWebContentsId = window.webContents.id
@@ -668,7 +727,7 @@ function createWindow(preload: string, primary = false): BrowserWindow {
     show(window)
     if (maximize && process.platform === 'darwin') window.maximize()
   })
-  applyWindowMaterial(window, runtime.preferences)
+  applyWindowMaterial(window, runtime.preferences, dark)
   // Shutdown, restart and log-off must not wait on a quit confirmation. query-session-end is only a question
   // that another application can veto without any follow-up message, so it does not count.
   if (process.platform === 'win32') window.on('session-end', () => { sessionEnding = true })
@@ -969,7 +1028,9 @@ async function promptAvailableUpdate(): Promise<void> {
 }
 async function openPath(path: string): Promise<void> { const error = await shell.openPath(path); if (error) throw new Error(error) }
 
-async function command(value: unknown, source: 'app' | 'shell' | 'native' = 'app'): Promise<boolean | void> {
+type CommandSource = 'app' | 'shell' | 'native' | 'web'
+
+async function command(value: unknown, source: CommandSource = 'app'): Promise<boolean | void> {
   if (!value || typeof value !== 'object' || !('type' in value)) throw new Error('Invalid Next command')
   const input = value as Record<string, unknown>
   const type = input.type
@@ -987,14 +1048,15 @@ async function command(value: unknown, source: 'app' | 'shell' | 'native' = 'app
   return loggedCommand(input, type, source)
 }
 
-async function loggedCommand(input: Record<string, unknown>, type: string, source: 'app' | 'shell' | 'native'): Promise<boolean | void> {
+async function loggedCommand(input: Record<string, unknown>, type: string, source: CommandSource): Promise<boolean | void> {
   // Each action replaces the previous action's failure notice; the failure recovery shows stays.
   runtime.actionFailure = ''
   const end = runtime.diagnostics.operation('electron.commands', type, { caller: source }, true)
   try { const result = await performCommand(input, type, source); end(); return result } catch (error) { end(error); throw error }
 }
 
-async function performCommand(input: Record<string, unknown>, type: string, source: 'app' | 'shell' | 'native'): Promise<boolean | void> {
+async function performCommand(input: Record<string, unknown>, type: string, source: CommandSource): Promise<boolean | void> {
+  const web = source === 'web'
   if (type === 'confirm-lan') return confirmLanAccess()
   // Setup offers the choice before the Host starts; the change notification shows the icon at once.
   if (type === 'app-icon') { runtime.saveAppIcon(input.appIcon); return }
@@ -1007,6 +1069,10 @@ async function performCommand(input: Record<string, unknown>, type: string, sour
   if (['check-updates', 'download-update', 'install-update'].includes(type)) {
     if (!['darwin', 'win32', 'linux'].includes(process.platform) || quitting || runtime.busy) return
     if (type === 'check-updates') {
+      if (web) {
+        await updates.check().catch(error => runtime.diagnostics.append(String(error), 'warn'))
+        return
+      }
       void updates.check().then(async () => {
         if (source !== 'native' || quitting) return
         const snapshot = updates.snapshot()
@@ -1029,17 +1095,16 @@ async function performCommand(input: Record<string, unknown>, type: string, sour
     }
     return
   }
-  if (runtime.busy || quitting) throw new Error(t('另一项操作正在进行，请稍候。', 'Another operation is in progress.'))
+  if (runtime.busy || deferredServiceRestart !== undefined || quitting) throw new Error(t('另一项操作正在进行，请稍候。', 'Another operation is in progress.'))
   runtime.busy = true; native.refresh()
   try {
     if (type === 'onboarding-complete' || type === 'onboarding-skip') {
       if (!onboarding || runtime.safeMode || runtime.recoveryMode || input.profile !== runtime.selected) throw new Error('Onboarding is unavailable for this Profile')
       if (type === 'onboarding-complete' && ((input.browserAccess !== undefined && typeof input.browserAccess !== 'boolean')
-        || (input.networkExposure !== undefined && input.networkExposure !== 'loopback' && input.networkExposure !== 'lan')
-        || (input.tokensAnywhere !== undefined && typeof input.tokensAnywhere !== 'boolean'))) throw new Error('Invalid setup choices')
+        || (input.networkExposure !== undefined && input.networkExposure !== 'loopback' && input.networkExposure !== 'lan'))) throw new Error('Invalid setup choices')
       // The Host has not loaded this Profile yet. Commit choices before starting it.
       runtime.profiles.finishOnboarding(runtime.selected, type === 'onboarding-complete'
-        ? { features: input.features, computerUse: input.computerUse, ...(typeof input.tokensAnywhere === 'boolean' ? { tokensAnywhere: input.tokensAnywhere } : {}) } : undefined)
+        ? { features: input.features, computerUse: input.computerUse } : undefined)
       if (type === 'onboarding-complete' && typeof input.browserAccess === 'boolean') {
         runtime.writePreferences({
           ...runtime.preferences,
@@ -1064,6 +1129,14 @@ async function performCommand(input: Record<string, unknown>, type: string, sour
       return
     }
     if (type === 'restart-app' || type === 'restart-recovery') {
+      if (web) {
+        if (type !== 'restart-app') throw new Error('Invalid Next command')
+        scheduleDeferredServiceRestart(() => {
+          relaunch = relaunchArguments(process.argv.slice(1), false, runtime.safeMode)
+          quitWithoutConfirmation()
+        })
+        return
+      }
       // Quit and Restart asks as quitting does; the recovery restart explains itself in its own dialog.
       if (!await (type === 'restart-recovery'
         ? confirmed(t('重启应用并进入恢复模式？', 'Restart the application in recovery mode?'),
@@ -1077,12 +1150,83 @@ async function performCommand(input: Record<string, unknown>, type: string, sour
     if (type === 'delete') {
       const name = profileName(input.name)
       if (name === runtime.selected || name === DEFAULT_PROFILE) throw new Error(t('不能移除当前或默认 Profile。', 'Cannot remove the active or default Profile.'))
-      if (await confirmed(t(`移除 Profile「${name}」？`, `Remove Profile “${name}”?`), t('其文件将移入恢复备份目录。共享的会话和设置会保留。', 'Its files move to recovery backups. Shared sessions and settings are retained.'))) runtime.recovery.removeProfile(name, runtime.selected)
+      if (web || await confirmed(t(`移除 Profile「${name}」？`, `Remove Profile “${name}”?`), t('其文件将移入恢复备份目录。共享的会话和设置会保留。', 'Its files move to recovery backups. Shared sessions and settings are retained.'))) runtime.recovery.removeProfile(name, runtime.selected)
       return
     }
     if (type === 'reload') {
       if (runtime.recoveryMode || onboarding) { openMain(); return }
-      await reloadMain(); return
+      let hotReload: DesktopHotReloadResult | undefined
+      let hotReloadError: unknown
+      try {
+        hotReload = await runtime.hotReload()
+      } catch (error) {
+        hotReloadError = error
+        runtime.diagnostics.record({ source: 'desktop', event: 'hot-reload.failed', level: 'warn', error })
+      }
+      if (quitting) return
+      if (hotReload !== undefined) {
+        runtime.diagnostics.record({
+          source: 'desktop',
+          event: 'hot-reload.complete',
+          fields: {
+            applied: hotReload.applied,
+            warnings: hotReload.warnings.length,
+            pendingCount: hotReload.pendingCount,
+            restartReason: hotReload.restartReason ?? null,
+          },
+          ...(hotReload.warnings.length > 0 ? { data: { warnings: hotReload.warnings } } : {}),
+        })
+      }
+      await reloadMain()
+      if (quitting || displayless) return
+      if (hotReloadError !== undefined) {
+        const message = maskSecrets(hotReloadError instanceof Error ? hotReloadError.message : String(hotReloadError))
+        const owner = raiseDialogOwner()
+        const options = {
+          type: 'warning' as const,
+          title: 'DSH NEXT',
+          message: t('热重载未能完成', 'Hot reload did not complete'),
+          detail: t(
+            `界面已重新加载，但插件服务热重载失败：\n${message}\n\n如果问题仍存在，可以重启应用。`,
+            `The interface reloaded, but plugin service hot reload failed:\n${message}\n\nIf the problem persists, restart the application.`,
+          ),
+          buttons: [t('确定', 'OK'), t('重启应用', 'Restart app')],
+          defaultId: 0,
+          cancelId: 0,
+        }
+        const choice = await (owner === undefined ? dialog.showMessageBox(options) : dialog.showMessageBox(owner, options))
+        if (choice.response === 1 && !quitting && await quitConfirmation.confirm('restart') && !quitting) {
+          relaunch = relaunchArguments(process.argv.slice(1), false, runtime.safeMode)
+          quitWithoutConfirmation()
+        }
+        return
+      }
+      if (hotReload !== undefined && (hotReload.restartReason !== undefined || hotReload.pendingCount > 0)) {
+        const owner = raiseDialogOwner()
+        const detail = hotReload.restartReason === 'package-moved'
+          ? t('界面已热重载，但部分插件包路径已变更，重启应用后才能加载最新版本。',
+            'The interface hot-reloaded, but a plugin package moved on disk and requires a restart to load the new version.')
+          : hotReload.pendingCount > 0
+            ? t(`界面已热重载，但有 ${hotReload.pendingCount} 个已更改的模块无法热替换，重启应用后才会生效。`,
+              `The interface hot-reloaded, but ${hotReload.pendingCount} changed module(s) cannot be hot-replaced and will take effect after a restart.`)
+            : t('界面已热重载，但部分已加载模块无法与磁盘比较，建议重启应用以确保所有插件为最新。',
+              'The interface hot-reloaded, but some loaded modules could not be compared with disk. Restart the application to ensure all plugins are up to date.')
+        const options = {
+          type: 'info' as const,
+          title: 'DSH NEXT',
+          message: t('部分更改需要重启应用才能生效', 'Some changes require restarting the application'),
+          detail,
+          buttons: [t('立即重启', 'Restart now'), t('稍后', 'Later')],
+          defaultId: 0,
+          cancelId: 1,
+        }
+        const choice = await (owner === undefined ? dialog.showMessageBox(options) : dialog.showMessageBox(owner, options))
+        if (choice.response === 0 && !quitting && await quitConfirmation.confirm('restart') && !quitting) {
+          relaunch = relaunchArguments(process.argv.slice(1), false, runtime.safeMode)
+          quitWithoutConfirmation()
+        }
+      }
+      return
     }
     if (type === 'devtools') { openMain(); (runtime.recoveryMode || onboarding ? shellWindow : mainWindow)!.webContents.toggleDevTools(); return }
     if (type === 'recovery-action') {
@@ -1154,7 +1298,7 @@ async function performCommand(input: Record<string, unknown>, type: string, sour
         await runtime.restart(() => runtime.writePreferences(preferences))
         if (mainWindow) await reloadMain()
       } else {
-        if (preferences.browserAccess && preferences.networkExposure === 'lan'
+        if (!web && preferences.browserAccess && preferences.networkExposure === 'lan'
           && (!runtime.preferences.browserAccess || runtime.preferences.networkExposure !== 'lan')
           && !await confirmLanAccess()) return
         await runtime.applyPreferences(preferences)
@@ -1177,11 +1321,18 @@ async function performCommand(input: Record<string, unknown>, type: string, sour
       'normal-mode': t('退出安全模式并重启原 Profile？', 'Exit Safe Mode and restart the original Profile?'),
     }
     // Without a display only a Host plugin can ask for a restart, on behalf of the user in the browser, and no
-    // native dialog could answer it; the restarted Host prints its new browser link.
-    const unattended = displayless && type === 'restart'
+    // native dialog could answer it; browser service settings already confirmed in-page.
+    const unattended = web || (displayless && type === 'restart')
     if (!unattended && !await confirmed(messages[String(type)] ?? t('重启工作环境以应用更改？', 'Restart the environment to apply this change?'))) return
     if (type === 'switch') {
       runtime.profiles.select(next)
+      if (web) {
+        scheduleDeferredServiceRestart(() => {
+          relaunch = relaunchArguments(process.argv.slice(1), false, false)
+          quitWithoutConfirmation()
+        })
+        return
+      }
       relaunch = relaunchArguments(process.argv.slice(1), false, false)
       quitWithoutConfirmation()
       return
@@ -1224,15 +1375,107 @@ async function performCommand(input: Record<string, unknown>, type: string, sour
       quitWithoutConfirmation()
       return
     }
+    if (web && type === 'restart') {
+      scheduleDeferredServiceRestart(() => {
+        void (async () => {
+          if (quitting || runtime.busy) return
+          runtime.busy = true; native.refresh()
+          try {
+            rendererRecovery?.stop()
+            onboarding = false
+            await recoveryStopping
+            await runtime.restart()
+            liveThemeSource = undefined
+            syncStartupTheme()
+            if (mainWindow && !mainWindow.isDestroyed()) await reloadMain()
+          } catch (error) {
+            runtime.report(error)
+          } finally {
+            runtime.busy = false; native.refresh()
+          }
+        })()
+      })
+      return
+    }
     await runtime.restart(change)
+    if (type === 'rollback' || type === 'repair-global' || type === 'restart') {
+      liveThemeSource = undefined
+      syncStartupTheme()
+    }
     await reloadMain()
     if (!runtime.safeMode && mainWindow) shellWindow?.close()
   } catch (error) {
-    // A refused directory or a full disk is shown where the user acted; it is not a Host failure.
-    if (['recovery-action', 'change-data-directory', 'backup-data-directory'].includes(type) || onboarding && (type === 'onboarding-complete' || type === 'onboarding-skip')) runtime.diagnostics.append(String(error), 'error')
+    // A refused directory, a full disk, or a rejected browser service command is shown where the user acted; it is not a Host failure.
+    if (web || ['recovery-action', 'change-data-directory', 'backup-data-directory'].includes(type) || onboarding && (type === 'onboarding-complete' || type === 'onboarding-skip')) runtime.diagnostics.append(String(error), 'error')
     else runtime.report(error)
     throw error
   } finally { runtime.busy = false; native.refresh() }
+}
+
+const SERVICE_RESTART_DELAY_MS = 150
+
+function scheduleDeferredServiceRestart(action: () => void): void {
+  if (deferredServiceRestart !== undefined) return
+  deferredServiceRestart = setTimeout(() => {
+    deferredServiceRestart = undefined
+    if (!quitting) action()
+  }, SERVICE_RESTART_DELAY_MS)
+  deferredServiceRestart.unref()
+}
+
+/** Answer browser-originated service settings queries and allowlisted commands through the shared command path. */
+async function handleServiceSettings(request: ServiceSettingsHostAction): Promise<unknown> {
+  if (request.action === 'state') {
+    const snapshot: ServiceSettingsSnapshot = {
+      available: true,
+      displayless,
+      state: state(false),
+      browserLinks: runtime.browserLinks(),
+      canExportCa: runtime.lan?.caCertificate !== undefined,
+    }
+    return snapshot
+  }
+  if (request.action === 'ca') {
+    const exported: ServiceSettingsCaExport = {
+      certificate: runtime.lan?.caCertificate ?? null,
+      filename: 'dsh-desktop-next-ca.crt',
+    }
+    return exported
+  }
+  if (request.action === 'diagnostics') {
+    if (quitting) throw new Error('Desktop is shutting down')
+    const renderer = mainWindow && !mainWindow.isDestroyed() ? await collectRendererDiagnostics(mainWindow.webContents) : undefined
+    if (renderer !== undefined) {
+      runtime.diagnostics.record({ source: 'renderer', event: 'export.snapshot', fields: rendererDiagnosticsFields(renderer) })
+    }
+    const tempFile = join(dirname(runtime.diagnostics.file), `web-diagnostics-${randomUUID()}.json`)
+    try {
+      await runtime.diagnostics.exportTo(tempFile, state(), renderer)
+    } catch (error) {
+      await unlink(tempFile).catch(() => {})
+      throw error
+    }
+    if (quitting) {
+      await unlink(tempFile).catch(() => {})
+      throw new Error('Desktop is shutting down')
+    }
+    const exported: ServiceSettingsDiagnosticsExport = {
+      file: tempFile,
+      filename: `dsh-desktop-next-diagnostics-${Date.now()}.json`,
+    }
+    return exported
+  }
+  const parsed = parseServiceSettingsCommand(request.command)
+  if (quitting) throw new Error('Desktop is shutting down')
+  if (parsed.type === 'preferences') {
+    // Browser clients can never disable browser access, which would lock out headless launches and cut off their own session.
+    await command({ type: 'preferences', preferences: { ...runtime.preferences, ...parsed.preferences, browserAccess: true } }, 'web')
+    return { ok: true } satisfies ServiceSettingsCommandResult
+  }
+  const switchingSame = parsed.type === 'switch' && parsed.name === runtime.selected && !runtime.safeMode && !runtime.recoveryMode && runtime.backend.state.phase === 'ready'
+  await command(parsed, 'web')
+  const restartRequired = parsed.type === 'restart' || parsed.type === 'restart-app' || (parsed.type === 'switch' && !switchingSame)
+  return { ok: true, ...(restartRequired ? { restartRequired: true } : {}) } satisfies ServiceSettingsCommandResult
 }
 
 async function restoreCheckpoint(id?: string): Promise<void> {
@@ -1566,16 +1809,23 @@ async function main(): Promise<void> {
   windowsLanguage = preferredDesktopLocale([...app.getPreferredSystemLanguages(), app.getLocale()])
   // Before any Profile is read or set up in a directory this launch may give up.
   if (!await confirmDataDirectory()) return
+  // Isolate shell UI documents into their own partition so defaultSession serves only dsh-app://app.
+  const shellSession = session.fromPartition(SHELL_PARTITION)
+  shellSession.setPermissionRequestHandler((_contents, _permission, callback) => { callback(false) })
+  shellSession.setPermissionCheckHandler(() => false)
+  shellSession.on('will-download', (event) => { event.preventDefault() })
+  shellSession.protocol.handle('dsh-app', async request => {
+    const url = new URL(request.url)
+    if (url.hostname !== 'shell') return new Response(null, { status: 403 })
+    const response = await serveWebDocument(request, join(root, 'lib/native-ui'), false)
+    response.headers.set('content-security-policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-src 'none'; base-uri 'none'")
+    return response
+  })
   protocol.handle('dsh-app', async request => {
     const url = new URL(request.url)
-    if (url.hostname === 'shell') {
-      const response = await serveWebDocument(request, join(root, 'lib/native-ui'), false)
-      response.headers.set('content-security-policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-src 'none'; base-uri 'none'")
-      return response
-    }
     if (url.hostname !== 'app') return new Response(null, { status: 404 })
     if (url.pathname === '/' || url.pathname === '/index.html' || url.pathname.startsWith('/assets/')
-      || ['/favicon.svg', '/manifest.webmanifest'].includes(url.pathname)) return serveWebDocument(request, webRoot)
+      || ['/favicon.svg', '/manifest.webmanifest'].includes(url.pathname)) return serveWebDocument(request, webRoot, true, currentLoadingTheme())
     const auth = runtime.auth
     if (!runtime.backend.host || !auth) return new Response(null, { status: 503 })
     return forwardWebRequest(request, auth.url, auth.cookie, auth.token)
@@ -1709,16 +1959,6 @@ async function main(): Promise<void> {
   installMediaPermissions(session.defaultSession, {
     window: () => mainWindow, language: () => windowsLanguage, warn: error => runtime.diagnostics.append(String(error), 'warn'),
   })
-  installAppDownloads(session.defaultSession, {
-    window: () => mainWindow, language: () => windowsLanguage, downloads: () => app.getPath('downloads'),
-    warn: error => runtime.diagnostics.append(String(error), 'warn'),
-    // The same gate as renderer fetches; the marker is supplied here because the download bypassed webRequest.
-    forward: async url => {
-      const auth = runtime.auth
-      if (!runtime.backend.host || !auth) return new Response(null, { status: 503 })
-      return forwardWebRequest(new Request(url, { headers: { [NATIVE_ACCESS_HEADER]: auth.token } }), auth.url, auth.cookie, auth.token)
-    },
-  })
   installFileActions?.({ app, ipcMain, net, session }, (event) => {
     assertSender(event, mainWindow, APP_URL)
     return mainWindow!
@@ -1740,22 +1980,25 @@ async function main(): Promise<void> {
       .then(path => path ?? null).finally(() => { picking = undefined })
     return picking
   })
-  session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ['<all_urls>'] }, (details, callback) => {
+  session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ['ws://127.0.0.1/*', 'wss://127.0.0.1/*'] }, (details, callback) => {
     const auth = runtime.auth
     const owner = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : undefined
-    const requestHeaders = appRequestHeaders(details, owner, auth?.token)
+    if (!auth || details.webContentsId !== owner?.id) return callback({})
     const target = new URL(details.url)
-    if (target.protocol !== 'ws:' || target.hostname !== '127.0.0.1'
-      || !auth || details.webContentsId !== owner?.id) return callback({ requestHeaders })
     const host = new URL(auth.url)
-    if (target.host !== host.host) return callback({ requestHeaders })
-    const headers = Object.fromEntries(Object.entries(requestHeaders).map(([key, value]) => [key.toLowerCase(), value]))
+    if (target.host !== host.host || target.protocol !== (host.protocol === 'https:' ? 'wss:' : 'ws:')) return callback({})
+    const headers = Object.fromEntries(Object.entries(details.requestHeaders).map(([key, value]) => [key.toLowerCase(), value]))
     if (headers.origin !== 'dsh-app://app') return callback({ cancel: true })
     callback({ requestHeaders: { ...headers, origin: host.origin, cookie: auth.cookie, [NATIVE_ACCESS_HEADER]: auth.token, 'sec-fetch-site': 'same-origin' } })
   })
   ipcMain.on(IPC.nativeThemeSet, (event, source: unknown) => {
     try { assertSender(event, mainWindow, APP_URL) } catch { return }
-    if (source === 'light' || source === 'dark' || source === 'system') nativeTheme.themeSource = source
+    if (!isThemeSource(source)) return
+    liveThemeSource = { profile: runtime.selected, source }
+    if (!runtime.safeMode) {
+      try { nativeThemeStore.remember(runtime.selected, source) } catch (error) { runtime.diagnostics.append(String(error), 'warn') }
+    }
+    applyNativeThemeSource(source)
   })
   ipcMain.on(IPC.locale, (event, language: unknown) => {
     try { assertSender(event, mainWindow, APP_URL) } catch { return }
@@ -1779,6 +2022,7 @@ async function main(): Promise<void> {
   runtime.safeMode = safeModeRequested
   runtime.recoveryMode = process.argv.includes(RECOVERY_ARGUMENT)
   runtime.initialize()
+  syncStartupTheme()
   runtime.memory.start()
   void prepareHostEnvironment()
   if (dataLocation.error && !runtime.safeMode) { runtime.recoveryMode = true; runtime.report(dataLocation.error, 'runtime-bootstrap') }
@@ -1791,10 +2035,7 @@ async function main(): Promise<void> {
     try {
       runtime.profiles.ensure(runtime.selected)
       onboarding = process.argv.includes(ONBOARDING_ARGUMENT) || runtime.profiles.onboardingRequired(runtime.selected)
-      if (onboarding) {
-        onboardingComputerUse = runtime.profiles.computerUseEnabled(runtime.selected)
-        onboardingTokensAnywhere = runtime.profiles.tokensAnywhereEnabled(runtime.selected)
-      }
+      if (onboarding) onboardingComputerUse = runtime.profiles.computerUseEnabled(runtime.selected)
     } catch (error) {
       onboarding = false
       runtime.recoveryMode = true
@@ -1939,6 +2180,8 @@ function keepRunning(): void {
 /** Hide the windows and stop the Host within the shutdown bound, then exit, relaunch or hand over to the update installer. */
 function shutDown(): void {
   quitting = true
+  clearTimeout(deferredServiceRestart)
+  deferredServiceRestart = undefined
   quitConfirmation.dispose()
   rendererRecovery?.stop()
   rendererEvidence.stop()

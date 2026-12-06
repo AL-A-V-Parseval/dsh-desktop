@@ -5,7 +5,7 @@ import { cleanupDisposableTree } from '../../dsh-plugin-desktop/src/disposable-t
 import { dirname, join } from 'node:path'
 import type { PlatformSession } from '@deepseek-ai/dsh-deepseek-account'
 import { DesktopBackendController } from './backend-controller.ts'
-import { DesktopHostExitError, DesktopHostFatalError, DesktopHostProcess, type DesktopAnywhereBridge, type DesktopPlatformLoginRequest, type DesktopQuitInspection } from './host-process.ts'
+import { DesktopHostExitError, DesktopHostFatalError, DesktopHostProcess, type DesktopAnywhereBridge, type DesktopHotReloadResult, type DesktopPlatformLoginRequest, type DesktopQuitInspection, type DesktopServiceSettingsHandler } from './host-process.ts'
 import { isDesktopAppIcon } from './app-icon.ts'
 import { DesktopPreferenceStore, parsePreferences } from './desktop-preferences.ts'
 import { DEFAULT_FEATURES, NextProfiles } from './profiles.ts'
@@ -63,6 +63,8 @@ interface RuntimeOptions {
   onPlatformLogin?(request: DesktopPlatformLoginRequest): void
   /** The Anywhere account's sign-in window and secret sealing. */
   anywhere?: DesktopAnywhereBridge
+  /** Browser-safe service settings operations forwarded by the Host over IPC. */
+  onServiceSettings?: DesktopServiceSettingsHandler
 }
 
 export class NextDesktopRuntime {
@@ -305,6 +307,15 @@ export class NextDesktopRuntime {
   dragResource(address: string, signal: AbortSignal): Promise<{ readonly path: string; readonly sha256: string; readonly size: number } | null> {
     const resources = this.backend.host === undefined ? undefined : this.hostProcess?.dragResources
     return resources === undefined ? Promise.reject(new Error('File drag Host unavailable')) : resources.resolve(address, signal)
+  }
+
+  /**
+   * Reconcile the running Host's profile patches and changed plugin modules through upstream HMR.
+   * @returns The reconciliation summary, or undefined in Safe Mode or while no Host is ready.
+   */
+  hotReload(): Promise<DesktopHotReloadResult> | undefined {
+    if (this.safeMode || this.backend.host === undefined) return undefined
+    return this.hostProcess?.hotReload()
   }
 
   /**
@@ -587,7 +598,8 @@ export class NextDesktopRuntime {
       { memory: (usage, pid) => { this.memory.hostMemory(usage, pid) }, exited: (exit, pid) => { this.memory.hostExited(exit, pid) },
         ...(this.operationHistory === undefined ? {} : { operation: this.operationHistory.host() }) },
       options.textures && { channel: options.textures.service.channel, receiver: options.textures.receiver },
-      options.anywhere)
+      options.anywhere,
+      options.onServiceSettings)
     this.hostProcess = host
     return {
       start: async (): Promise<void> => {

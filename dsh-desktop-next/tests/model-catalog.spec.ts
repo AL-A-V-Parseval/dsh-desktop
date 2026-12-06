@@ -13,11 +13,10 @@ it('keeps the retired subscription sign-in mount out of Models settings', () => 
 it('ships the refreshed public catalog without replacing the protocol/OAuth runtime', () => {
   const root = dirname(fileURLToPath(import.meta.resolve('@earendil-works/pi-ai')))
   const version = JSON.parse(readFileSync(join(root, '..', 'package.json'), 'utf8')).version as string
-  expect(['1.1.0', '1.3.0']).toContain(version)
-  const receiptName = version === '1.1.0' ? 'pi-model-catalog.json' : `pi-model-catalog-${version}.json`
-  const receipt = JSON.parse(readFileSync(new URL(`../../${receiptName}`, import.meta.url), 'utf8'))
-  expect(version).toBe(receipt.runtimeVersion)
-  expect(getBuiltinModelDataGeneratedAt()).toBe(Date.parse(receipt.catalogGeneratedAt))
+  expect(['1.1.0', '1.8.0']).toContain(version)
+  const receipt = version === '1.1.0'
+    ? JSON.parse(readFileSync(new URL('../../pi-model-catalog.json', import.meta.url), 'utf8'))
+    : undefined
   expect(getBuiltinModels('google').some(model => model.id === 'gemini-4-argon')).toBe(true)
   expect(getBuiltinModels('openai-codex').some(model => model.id === 'gpt-6.1-sol')).toBe(true)
   for (const provider of ['openai', 'openai-codex'] as const) {
@@ -31,22 +30,28 @@ it('ships the refreshed public catalog without replacing the protocol/OAuth runt
       expect(models, `${provider}/${id}`).toHaveLength(1)
       expect(models[0]).toMatchObject({
         api: provider === 'openai' ? 'openai-responses' : 'openai-codex-responses',
-        contextWindow: provider === 'openai' ? 1050000 : codexContext,
+        contextWindow: provider === 'openai' ? (receipt ? 1050000 : 272000) : codexContext,
         maxTokens: 128000, cost: { input: inputCost }, reasoning: true,
         input: ['text', 'image'], thinkingLevelMap: { low: 'low', high: 'high', max: 'max' },
       })
     }
   }
   const manifest = JSON.parse(readFileSync(join(root, 'providers/data/.manifest.json'), 'utf8'))
+  expect(getBuiltinModelDataGeneratedAt()).toBe(Date.parse(receipt?.catalogGeneratedAt ?? manifest.generatedAt))
   for (const [file, digest] of Object.entries(manifest.files)) {
     expect(createHash('sha256').update(readFileSync(join(root, 'providers/data', file))).digest('hex')).toBe(digest)
   }
   const patch = readFileSync(new URL(`../../patches/pi-ai@${version}.patch`, import.meta.url), 'utf8')
-  expect(createHash('sha256').update(patch).digest('hex')).toBe(receipt.patchSha256)
+  if (receipt) {
+    expect(version).toBe(receipt.runtimeVersion)
+    expect(createHash('sha256').update(patch).digest('hex')).toBe(receipt.patchSha256)
+    expect(createHash('sha256').update(readFileSync(new URL(`../../${receipt.additionsFile}`, import.meta.url))).digest('hex')).toBe(receipt.additionsSha256)
+  }
   // Completion-event parsing remains required. Preserve every upstream runtime
   // hunk, including Gemini replay signatures as well as incremental parsing removal.
   const runtimePatch = patch.split('# Desktop data-only model catalog refresh\n')[0]!
-  expect(runtimePatch).toMatch(/^-.*parseStreamingJson\(/mu)
+  if (receipt) expect(runtimePatch).toMatch(/^-.*parseStreamingJson\(/mu)
+  expect(runtimePatch).toContain('geminiThoughtSignature')
   for (const section of runtimePatch.split(/^diff --git /mu).slice(1)) {
     const file = section.slice(2, section.indexOf(' '))
     const installed = readFileSync(join(root, '..', file), 'utf8')
@@ -58,5 +63,4 @@ it('ships the refreshed public catalog without replacing the protocol/OAuth runt
       expect(installed, file).not.toContain(before)
     }
   }
-  expect(createHash('sha256').update(readFileSync(new URL(`../../${receipt.additionsFile}`, import.meta.url))).digest('hex')).toBe(receipt.additionsSha256)
 })

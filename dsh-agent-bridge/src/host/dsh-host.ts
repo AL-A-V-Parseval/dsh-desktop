@@ -5,7 +5,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
-import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller'
+import type { ModelCatalog } from '@deepseek-ai/dsh-api-settings-controller'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { ToolCallView, ToolResult, ToolResultView } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
@@ -53,7 +53,7 @@ export function hostMessage(error: unknown): string {
 }
 
 export class DshHost {
-  private catalogTask: Promise<ModelCatalog> | undefined
+  private catalogTask: Promise<ModelCatalog | undefined> | undefined
   private catalogAt = 0
   /** MCP servers clients declared, mounted per Agent and shared by every connection. */
   readonly mcp = new McpMounts()
@@ -145,10 +145,24 @@ export class DshHost {
   /** The model catalog, cached for a minute and refreshed when DSH's providers change. */
   async catalog(): Promise<ModelCatalog | undefined> {
     if (!this.catalogTask || Date.now() - this.catalogAt > 60_000) {
+      // DSH 0.2.3-alpha.4 moved modelCatalog() from sessionController to modelController.catalog();
+      // read structurally so 0.2.2 and 0.2.3 hosts both work.
+      const models = (this.ctx as unknown as { get(name: string): unknown }).get('modelController') as
+        { catalog?(): Promise<ModelCatalog> } | undefined
+      const legacy = this.controller as unknown as { modelCatalog?(): Promise<ModelCatalog> }
+      const task = typeof models?.catalog === 'function'
+        ? models.catalog()
+        : typeof legacy.modelCatalog === 'function'
+          ? legacy.modelCatalog()
+          : undefined
+      // Do not cache when neither service is mounted yet (modelController may start after sessionController).
+      if (!task) return undefined
       this.catalogAt = Date.now()
-      const task = this.controller.modelCatalog()
       this.catalogTask = task
-      task.catch(() => { if (this.catalogTask === task) this.catalogTask = undefined })
+      task.then(
+        value => { if (value === undefined && this.catalogTask === task) this.catalogTask = undefined },
+        () => { if (this.catalogTask === task) this.catalogTask = undefined },
+      )
     }
     try { return await this.catalogTask } catch (error) {
       this.log.warn('agent-bridge: model catalog unavailable', error)

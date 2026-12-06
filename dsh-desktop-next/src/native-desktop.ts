@@ -9,6 +9,7 @@ import { roleApplicationMenuTemplate } from './menu-locale.ts'
 import { notificationCopy, notificationEnabled } from './notifications.ts'
 import type { DesktopCommand, DesktopPreferences, DesktopState, DesktopNotification } from './desktop-contract.ts'
 import { windowMaterial } from './window-material.ts'
+import { safeNativeThemeDark } from './native-theme.ts'
 import { updateLabel } from './update-state.ts'
 
 /** Keep native accelerators and tray actions, without a persistent Linux menu strip. */
@@ -24,10 +25,10 @@ export function refreshApplicationMenu(items: MenuItemConstructorOptions[], lang
   }
 }
 
-export function applyWindowMaterial(window: BrowserWindow, preferences: DesktopPreferences): void {
+export function applyWindowMaterial(window: BrowserWindow, preferences: DesktopPreferences, dark = safeNativeThemeDark(nativeTheme)): void {
   const material = windowMaterial(preferences)
   if (process.platform === 'darwin') window.setVibrancy(material === 'transparent' ? 'sidebar' : null)
-  window.setBackgroundColor(material === 'off' ? nativeTheme.shouldUseDarkColors ? '#1b1b1c' : '#f9fafb' : '#00000000')
+  window.setBackgroundColor(material === 'off' ? dark ? '#1b1b1c' : '#f9fafb' : '#00000000')
 }
 
 /** icons:export writes the classic set into its own directory below `build` and `assets`. */

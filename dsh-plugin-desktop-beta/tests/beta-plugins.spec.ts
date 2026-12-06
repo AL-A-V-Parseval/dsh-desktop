@@ -40,6 +40,7 @@ function overview(packages: Record<string, any>[]) {
   const groups: { options: Record<string, any>; view: (props: any) => Node }[] = []
   const locale = { language: 'zh' }
   let View: ((props: any) => Node) | undefined
+  const setBundleEnabled = vi.fn(async () => ({ ok: true as const, value: { application: 'applied' } }))
   const ctx: any = {
     get: (key: string) => key === 'slots' ? ctx.slots : undefined,
     on: () => () => {},
@@ -47,7 +48,7 @@ function overview(packages: Record<string, any>[]) {
     locale: { bind: () => (key: string) => key === 'language' ? locale.language : key },
     remote: {
       $on: () => () => {},
-      pluginManager: { listBundles: vi.fn(async () => ({ ok: true as const, value: packages })), setBundleEnabled: vi.fn() },
+      pluginManager: { listBundles: vi.fn(async () => ({ ok: true as const, value: packages })), setBundleEnabled },
     },
     slots: {
       // The official page's snapshot seeds the first render, as on a Host that already listed its bundles.
@@ -65,13 +66,17 @@ function overview(packages: Record<string, any>[]) {
   }
   registerPluginControls(ctx as Context)
   const onOpenBundle = vi.fn()
-  const onSetBundleEnabled = vi.fn()
-  const props = { context: ctx, t: (key: string) => key === 'language' ? 'zh' : key, onOpenBundle, onOpenItem: vi.fn(), onSetBundleEnabled, busyBundles: [] as string[] }
-  return { configs, hidden, groups, locale, onOpenBundle, onSetBundleEnabled, tree: () => { hooks.cursor = 0; return View!(props) } }
+  const props = { context: ctx, t: (key: string) => key === 'language' ? 'zh' : key, onOpenBundle, onOpenItem: vi.fn() }
+  return { configs, hidden, groups, locale, onOpenBundle, setBundleEnabled, tree: () => { hooks.cursor = 0; return View!(props) } }
 }
 
-it('lists OAR subagents followed by on-demand IM and sidechat in Beta plugins', () => {
-  expect(BETA_PLUGIN_BUNDLES).toEqual([OFFICIAL_OAR_SUBAGENTS.bundle, '@deepseek-ai/dsh-im-bundle', '@deepseek-ai/dsh-client-ui-sidechat'])
+it('lists OAR subagents, Environment and on-demand IM and sidechat in Beta plugins', () => {
+  expect(BETA_PLUGIN_BUNDLES).toEqual([
+    OFFICIAL_OAR_SUBAGENTS.bundle,
+    '@deepseek-ai/dsh-client-ui-environment',
+    '@deepseek-ai/dsh-im-bundle',
+    '@deepseek-ai/dsh-client-ui-sidechat',
+  ])
   const page = overview(BASE_BUNDLES.map(name => ({ name, enabled: false })))
   expect(page.hidden).toEqual(BASE_BUNDLES)
   expect(page.groups).toHaveLength(1)
@@ -83,17 +88,14 @@ it('lists OAR subagents followed by on-demand IM and sidechat in Beta plugins', 
   expect(options.label()).toBe('Beta plugins')
 })
 
-it('keeps Remote Control, Tokens Anywhere and Computer Use (Next) as the only cards above the official groups', () => {
+it('keeps Remote Control, Tokens Anywhere and Computer Use (Next) as the only cards above the official groups', async () => {
   const page = overview([
-    ...BASE_BUNDLES.map(name => name === '@agents-anywhere/dsh-tokens-anywhere'
-      ? { name, enabled: false, installed: false, availability: 'missing', installTarget: { spec: `${name}@latest`, version: 'latest' } }
-      : { name, enabled: false }),
+    ...BASE_BUNDLES.map(name => ({ name, enabled: false, installed: false, optional: true, availability: 'installation' })),
     { name: OFFICIAL_OAR_SUBAGENTS.bundle, enabled: false },
   ])
   const cards = named(page.tree(), 'PluginCard')
   expect(cards.map(node => node.props.title)).toEqual(['远程控制', 'Tokens Anywhere', 'Computer Use（Next）'])
   const tokensCard = cards[1]!
-  expect(tokensCard.props.tags?.props.children).toBe('未安装')
   tokensCard.props.onOpen()
   expect(page.onOpenBundle).toHaveBeenCalledWith('@agents-anywhere/dsh-tokens-anywhere')
   const settings = named(tokensCard, 'TokensAnywhereSettings')[0]!
@@ -102,15 +104,15 @@ it('keeps Remote Control, Tokens Anywhere and Computer Use (Next) as the only ca
   expect(toggle.props.checked).toBe(false)
   expect(toggle.props.disabled).toBe(false)
   toggle.props.onChange(true)
-  expect(page.onSetBundleEnabled).toHaveBeenCalledWith('@agents-anywhere/dsh-tokens-anywhere', true)
+  await Promise.resolve()
+  expect(page.setBundleEnabled).toHaveBeenCalledWith('@agents-anywhere/dsh-tokens-anywhere', true)
 })
 
-it('drops the not-installed tag once Tokens Anywhere is installed in the profile', () => {
+it('reflects enabled state on the built-in Tokens Anywhere card', () => {
   const page = overview([
-    { name: '@agents-anywhere/dsh-tokens-anywhere', enabled: true, installed: true, availability: 'profile' },
+    { name: '@agents-anywhere/dsh-tokens-anywhere', enabled: true, installed: false, optional: true, availability: 'installation' },
   ])
   const tokensCard = named(page.tree(), 'PluginCard').find(node => node.props.title === 'Tokens Anywhere')!
-  expect(tokensCard.props.tags).toBeUndefined()
   const settings = named(tokensCard, 'TokensAnywhereSettings')[0]!
   const rendered = (settings.type as (props: any) => Node)(settings.props)
   const toggle = nodes(rendered).find(node => node.type === 'input' && node.props.label === '启用 Tokens Anywhere')!
@@ -128,11 +130,7 @@ it('says on the Beta plugins page that the official plugins are optional and may
   expect(en.props.children).toBe('These plugins come from the official DeepSeek Harness releases. Download, configure and enable them as you need them; they may still be incomplete.')
 })
 
-it('opens Feishu/Lark, QQ and routing forms from the official IM bundle detail slot', () => {
+it('leaves the official IM bundle detail slot to the official IM connector UI', () => {
   const page = overview([])
-  const config = page.configs.get('@deepseek-ai/dsh-im-bundle')!
-  const sections = named(config({ t: () => 'zh', view: 'page' }), 'ImSection')
-  expect(sections.map(section => [section.props.row, section.props.title])).toEqual([
-    ['im', '会话与规则'], ['im-feishu', '飞书 / Lark 机器人'], ['im-qq', 'QQ 机器人'], ['im-session-commands', '会话命令'],
-  ])
+  expect(page.configs.has('@deepseek-ai/dsh-im-bundle')).toBe(false)
 })

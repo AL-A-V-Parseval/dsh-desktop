@@ -34,7 +34,8 @@ import {
   type TimelineSlice,
   type WatchEvent,
 } from '@anywhere-labs/aap'
-import type { ModelCatalog, ModelSelection, SessionSummary } from '@deepseek-ai/dsh-api-session-controller'
+import type { ModelSelection, SessionSummary } from '@deepseek-ai/dsh-api-session-controller'
+import type { ModelCatalog } from '@deepseek-ai/dsh-api-settings-controller'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { SubagentRunEndInfo, SubagentRunInfo } from '@deepseek-ai/dsh-subagent'
 import { randomUUID } from 'node:crypto'
@@ -804,7 +805,7 @@ export class DshAapHandler implements AapHandler {
       const raw = params.values[OPTION.model]
       const found = typeof raw === 'string' ? findModel(catalog, raw) : undefined
       if (!found) throw new AapError('invalid_argument', 'Unknown model selection')
-      const effort = carriedEffort(found.entry, currentModel?.reasoningEffort)
+      const effort = carriedEffort(found.entry, currentModel?.reasoningEffort, found.provider)
       currentModel = { provider: found.provider, model: found.entry.id, ...(effort ? { reasoningEffort: effort } : {}) }
       try {
         await this.host.controller.selectModel({ sessionId: params.session_id as SessionId, ...currentModel })

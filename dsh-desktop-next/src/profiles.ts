@@ -4,20 +4,18 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSy
 import { createRequire } from 'node:module'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { bundlePatchPaths, composeEntries, getDshRuntimeVersion, initProfile, loadOverlayPatches, loadProfileDirectory, readProfilePatches, resolveBundleDir, sanitizeProfile, type Profile, type ProfileContext, type ProfilePnpmInvocation } from '@deepseek-ai/dsh-app-boot'
+import { bundlePatchPaths, getDshRuntimeVersion, initProfile, loadOverlayPatches, loadProfileDirectory, readProfilePatches, resolveBundleDir, sanitizeProfile, type Profile, type ProfileContext, type ProfilePnpmInvocation } from '@deepseek-ai/dsh-app-boot'
 import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
 import { atomicJson, atomicText, readPrivateFile, removePrivateFileBom } from './private-files.ts'
 import { NextRecovery } from './recovery.ts'
 import { DEFAULT_PROFILE } from './desktop-contract.ts'
-import { hasImCredential } from './im-credentials.ts'
-import { IM_ROWS } from './im-settings.ts'
-import { BETA_ON_DEMAND } from './upstream-family-labels.ts'
 import { computerUsePatch } from './profile-computer-use.ts'
 import { pluginMarketPatch } from './profile-plugin-market.ts'
 import { RETIRED_SCHEDULE_BUNDLE, retiredSchedulePatch } from './profile-schedule.ts'
 import { removeLinkProjectionsSafely } from '../../dsh-plugin-desktop/src/link-projections.ts'
 import { insideArchive, unpackedPath } from './asar-archive-policy.ts'
 import { PROFILE_VERSIONED_BUNDLES, PROFILE_TEMPLATES, RETIRED_PROFILE_BUNDLES, profileOverlays } from './upstream-family.ts'
+import { OFFICIAL_IM_BUNDLE } from './upstream-family-labels.ts'
 
 export const NEXT_PACKAGE = fileURLToPath(new URL('../package.json', import.meta.url))
 export const WEB_BUNDLES = [...PROFILE_TEMPLATES.web!.bundles]
@@ -38,8 +36,8 @@ export const BUNDLED_PLUGIN_PACKAGES = Object.freeze(['dsh-plugin-subscriptions'
 export const OFFICIAL_MARKET_PACKAGE = '@deepseek-ai/dsh-experimental-plugin-market-bundle'
 
 /** Legacy shell shape, now projected from the standard Profile bundle selection. */
-export interface Features { remoteControl: boolean; market: boolean; dshMarket?: boolean; officialMarket?: boolean }
-export interface OnboardingChoices { features: Features; computerUse: boolean; tokensAnywhere?: boolean }
+export interface Features { remoteControl: boolean; market: boolean; dshMarket?: boolean; officialMarket?: boolean; tokensAnywhere?: boolean }
+export interface OnboardingChoices { features: Features; computerUse: boolean }
 export const DEFAULT_FEATURES: Readonly<Features> = { remoteControl: false, market: false }
 
 interface ProfileManifest {
@@ -50,17 +48,18 @@ interface ProfileManifest {
      * rc.2 optional bundle, 2 retired that bundle once upstream removed it.
      */
     desktopNextScheduleBundle?: number
-    desktopNextOnboarding?: { version: number; outcome: 'completed' | 'skipped'; accountPending?: boolean; tokensAnywherePending?: boolean }
+    desktopNextOnboarding?: { version: number; outcome: 'completed' | 'skipped'; accountPending?: boolean }
     profile: { bundles: string[] }
   }
   [key: string]: unknown
 }
 
 function applyFeatures(manifest: ProfileManifest, features: Features): void {
-  const optional = [AA_PACKAGE, COMMUNITY_MARKET_PACKAGE, DSH_MARKET_PACKAGE, OFFICIAL_MARKET_PACKAGE]
+  const optional = [AA_PACKAGE, TOKENS_ANYWHERE_PACKAGE, COMMUNITY_MARKET_PACKAGE, DSH_MARKET_PACKAGE, OFFICIAL_MARKET_PACKAGE]
   manifest.dsh.profile.bundles = [...manifest.dsh.profile.bundles.filter(name => !optional.includes(name)),
     ...(features.market ? [COMMUNITY_MARKET_PACKAGE] : []), ...(features.dshMarket ? [DSH_MARKET_PACKAGE] : []),
-    ...(features.officialMarket ? [OFFICIAL_MARKET_PACKAGE] : []), ...(features.remoteControl ? [AA_PACKAGE] : [])]
+    ...(features.officialMarket ? [OFFICIAL_MARKET_PACKAGE] : []), ...(features.remoteControl ? [AA_PACKAGE] : []),
+    ...(features.tokensAnywhere ? [TOKENS_ANYWHERE_PACKAGE] : [])]
   manifest.dsh.desktopNextPlugins = 1
 }
 
@@ -78,12 +77,14 @@ export function parseFeatures(value: unknown): Features {
   if (typeof features.remoteControl !== 'boolean' || typeof features.market !== 'boolean'
     || (features.dshMarket !== undefined && typeof features.dshMarket !== 'boolean')
     || (features.officialMarket !== undefined && typeof features.officialMarket !== 'boolean')
-    || Object.keys(features).some(key => !['remoteControl', 'market', 'dshMarket', 'officialMarket'].includes(key))) throw new Error('Invalid Next features')
+    || (features.tokensAnywhere !== undefined && typeof features.tokensAnywhere !== 'boolean')
+    || Object.keys(features).some(key => !['remoteControl', 'market', 'dshMarket', 'officialMarket', 'tokensAnywhere'].includes(key))) throw new Error('Invalid Next features')
   return {
     remoteControl: features.remoteControl,
     market: features.market,
     ...(features.dshMarket ? { dshMarket: true } : {}),
     ...(features.officialMarket ? { officialMarket: true } : {}),
+    ...(features.tokensAnywhere ? { tokensAnywhere: true } : {}),
   }
 }
 
@@ -176,7 +177,8 @@ export class NextProfiles {
       const bundles = manifest.dsh.profile.bundles
       return { remoteControl: bundles.includes(AA_PACKAGE), market: bundles.includes(COMMUNITY_MARKET_PACKAGE),
         ...(bundles.includes(DSH_MARKET_PACKAGE) ? { dshMarket: true } : {}),
-        ...(bundles.includes(OFFICIAL_MARKET_PACKAGE) ? { officialMarket: true } : {}) }
+        ...(bundles.includes(OFFICIAL_MARKET_PACKAGE) ? { officialMarket: true } : {}),
+        ...(bundles.includes(TOKENS_ANYWHERE_PACKAGE) ? { tokensAnywhere: true } : {}) }
     }
     const file = join(this.directory(name), 'desktop-next.features.json')
     const text = readPrivateFile(file)
@@ -205,47 +207,26 @@ export class NextProfiles {
   computerUseEnabled(name: string): boolean {
     return computerUsePatch(readPrivateFile(join(this.directory(name), 'cordis.patch.yml')) ?? '[]\n').enabled
   }
-  /** Read whether the on-demand Tokens Anywhere bundle is installed and selected in this Profile. */
-  tokensAnywhereEnabled(name: string): boolean {
-    const manifest = this.manifest(name)
-    const dependencies = isRecord(manifest.dependencies) ? manifest.dependencies : {}
-    return Object.hasOwn(dependencies, TOKENS_ANYWHERE_PACKAGE)
-      && manifest.dsh.profile.bundles.includes(TOKENS_ANYWHERE_PACKAGE)
-  }
   /** Save choices before completion. Skip preserves both bundles and the user's patch verbatim. */
   finishOnboarding(name: string, value?: unknown): void {
     const manifest = this.manifest(name)
     const patchPath = join(this.directory(name), 'cordis.patch.yml')
     let originalPatch: string | undefined
     let nextPatch: string | undefined
-    let tokensAnywherePending = false
     if (value !== undefined) {
       if (!value || typeof value !== 'object' || Array.isArray(value)
-        || Object.keys(value).some(key => !['features', 'computerUse', 'tokensAnywhere'].includes(key))) throw new Error('Invalid onboarding choices')
+        || Object.keys(value).some(key => !['features', 'computerUse'].includes(key))) throw new Error('Invalid onboarding choices')
       const choices = value as Record<string, unknown>
       const features = parseFeatures(choices.features)
       if (features.market && features.dshMarket) throw new Error('Select only one plugin market')
       if (typeof choices.computerUse !== 'boolean') throw new Error('Invalid Computer Use choice')
-      if (choices.tokensAnywhere !== undefined && typeof choices.tokensAnywhere !== 'boolean') throw new Error('Invalid Tokens Anywhere choice')
       originalPatch = readPrivateFile(patchPath)
       nextPatch = computerUsePatch(originalPatch ?? '[]\n', choices.computerUse).text
       if (features.officialMarket) nextPatch = pluginMarketPatch(nextPatch, true).text
       applyFeatures(manifest, features)
-      const dependencies = isRecord(manifest.dependencies) ? manifest.dependencies : {}
-      const tokensInstalled = Object.hasOwn(dependencies, TOKENS_ANYWHERE_PACKAGE)
-      if (choices.tokensAnywhere === true) {
-        if (tokensInstalled) {
-          if (!manifest.dsh.profile.bundles.includes(TOKENS_ANYWHERE_PACKAGE)) manifest.dsh.profile.bundles.push(TOKENS_ANYWHERE_PACKAGE)
-        } else {
-          tokensAnywherePending = true
-        }
-      } else if (choices.tokensAnywhere === false) {
-        manifest.dsh.profile.bundles = manifest.dsh.profile.bundles.filter(bundle => bundle !== TOKENS_ANYWHERE_PACKAGE)
-      }
     }
     manifest.dsh.desktopNextOnboarding = { version: 1, outcome: value === undefined ? 'skipped' : 'completed',
-      ...(value === undefined ? {} : { accountPending: true }),
-      ...(tokensAnywherePending ? { tokensAnywherePending: true } : {}) }
+      ...(value === undefined ? {} : { accountPending: true }) }
     const patchChanged = nextPatch !== undefined && nextPatch !== originalPatch
     if (patchChanged && nextPatch !== undefined) atomicText(patchPath, nextPatch)
     try {
@@ -267,6 +248,7 @@ export class NextProfiles {
       ...this.features(name),
       dshMarket: manifest.dsh.profile.bundles.includes(DSH_MARKET_PACKAGE),
       officialMarket: manifest.dsh.profile.bundles.includes(OFFICIAL_MARKET_PACKAGE),
+      tokensAnywhere: manifest.dsh.profile.bundles.includes(TOKENS_ANYWHERE_PACKAGE),
     })
   }
   /**
@@ -314,24 +296,33 @@ export class NextProfiles {
     const dir = this.directory(name)
     const declared = this.manifest(name).dependencies
     const dependencies = isRecord(declared) ? declared : {}
+    // Bundles that Desktop now ships as installation optionalBundles must leave the Profile's own
+    // dependencies so the Host loads the single bundled copy (avoiding duplicate im-core instances),
+    // while preserving the user's bundle enablement in `dsh.profile.bundles`.
+    const movedToBundled = OFFICIAL_IM_BUNDLE !== undefined && Object.hasOwn(dependencies, OFFICIAL_IM_BUNDLE)
+      ? [OFFICIAL_IM_BUNDLE]
+      : []
     const stale = PROFILE_VERSIONED_BUNDLES.filter((bundle) => {
-      if (!Object.hasOwn(dependencies, bundle)) return false
+      if (movedToBundled.includes(bundle) || !Object.hasOwn(dependencies, bundle)) return false
       // The installed copy decides; a dependency pnpm never placed keeps the exact version it was saved with.
       let version = dependencies[bundle]
       try { version = (JSON.parse(readFileSync(join(dir, 'node_modules', bundle, 'package.json'), 'utf8')) as { version?: unknown }).version }
       catch { /* not installed */ }
       return version !== runtimeVersion
     })
-    if (stale.length === 0) return []
-    const run = spawnSync(pnpm.command, [...pnpm.args, '--config.offline=true', 'remove', ...stale], {
+    const toRemove = [...movedToBundled, ...stale]
+    if (toRemove.length === 0) return []
+    const run = spawnSync(pnpm.command, [...pnpm.args, '--config.offline=true', 'remove', ...toRemove], {
       cwd: dir, env: { ...process.env, ...pnpm.env }, encoding: 'utf8', timeout: ON_DEMAND_REMOVAL_TIMEOUT_MS, windowsHide: true,
     })
     if (run.error !== undefined) throw run.error
     if (run.status !== 0) throw new Error(`pnpm remove exited with ${String(run.status)}: ${`${run.stdout}${run.stderr}`.trim().slice(-2_000)}`)
-    const manifest = this.manifest(name)
-    manifest.dsh.profile.bundles = manifest.dsh.profile.bundles.filter(bundle => !stale.includes(bundle))
-    atomicJson(join(dir, 'package.json'), manifest)
-    return stale
+    if (stale.length > 0) {
+      const manifest = this.manifest(name)
+      manifest.dsh.profile.bundles = manifest.dsh.profile.bundles.filter(bundle => !stale.includes(bundle))
+      atomicJson(join(dir, 'package.json'), manifest)
+    }
+    return toRemove
   }
   /**
    * Repair a Profile as upstream Desktop's plugin recovery does, after a complete backup: the Profile
@@ -523,36 +514,5 @@ export function readNextProfilePatches(projectDir: string, home: string, overlay
     installAnchor: NEXT_PACKAGE, cwd: process.cwd(), home, startedBundles: profile.layers.map(layer => layer.packageName),
     ...profileOverlays('dsh-desktop-next', overlays),
     telemetryDisabledEnv: process.env.DSH_TELEMETRY_DISABLED }
-  const patches = readProfilePatches('dsh-desktop-next', context, profile)
-  if (profile.layers.some(layer => layer.packageName === BETA_ON_DEMAND.im)) {
-    // Gate the effective adapter after all overrides, without persisting a disabled switch.
-    // Saving credentials recomposes this same view and restores the operator's enablement.
-    for (const row of composeEntries([patches])) {
-      if (row.id !== 'im-feishu' && row.id !== 'im-qq') continue
-      if (row.name !== IM_ROWS[row.id] || row.disabled === true) continue
-      const config = row.config ?? {}
-      if (typeof config !== 'object' || Array.isArray(config) || '__jsExpr' in config) continue
-      if (!hasImCredential(config.appId) || !hasImCredential(config[row.id === 'im-qq' ? 'secret' : 'appSecret'])) {
-        patches.push({ id: row.id, name: row.name, disabled: true })
-      }
-    }
-  }
-  return patches
-}
-
-/**
- * Consume the one-shot onboarding flag requesting automatic on-demand installation of Tokens Anywhere.
- * Clears the flag atomically before returning `true` so a failed or offline install never loops on restart.
- */
-export function consumePendingTokensAnywhereInstall(profileDir: string): boolean {
-  const file = join(profileDir, 'package.json')
-  const raw = readPrivateFile(file)
-  if (raw === undefined) return false
-  let parsed: unknown
-  try { parsed = JSON.parse(raw) } catch { return false }
-  if (!isRecord(parsed) || !isRecord(parsed.dsh) || !isRecord(parsed.dsh.desktopNextOnboarding)) return false
-  if (parsed.dsh.desktopNextOnboarding.tokensAnywherePending !== true) return false
-  delete parsed.dsh.desktopNextOnboarding.tokensAnywherePending
-  atomicJson(file, parsed)
-  return true
+  return readProfilePatches('dsh-desktop-next', context, profile)
 }
