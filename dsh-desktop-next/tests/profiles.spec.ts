@@ -6,7 +6,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { composeEntries, createRuntimeResolution, getDshRuntimeVersion, loadOverlayPatches, loadProfileDirectory, resolveBundleDir, type ProfilePnpmInvocation } from '@deepseek-ai/dsh-app-boot'
 import { OFFICIAL_ON_DEMAND_CATALOG, ON_DEMAND_BUNDLES } from '@deepseek-ai/dsh-official-bundles'
 import { OPTIONAL_BUNDLES } from '../src/upstream-family.ts'
-import { AA_PACKAGE, COMMUNITY_MARKET_PACKAGE, DSH_MARKET_PACKAGE, loadNextProfile, NEXT_PACKAGE, NextProfiles, OFFICIAL_MARKET_PACKAGE, profileName, readNextProfilePatches, WEB_BUNDLES } from '../src/profiles.ts'
+import { AA_PACKAGE, COMMUNITY_MARKET_PACKAGE, DSH_MARKET_PACKAGE, loadNextProfile, NEXT_PACKAGE, NextProfiles, OFFICIAL_MARKET_PACKAGE, profileName, readNextProfilePatches, TOKENS_ANYWHERE_PACKAGE, WEB_BUNDLES } from '../src/profiles.ts'
 import { DEFAULT_OFFICIAL_MARKET_INDEX_URL } from '../src/profile-plugin-market.ts'
 import * as privateFiles from '../src/private-files.ts'
 import * as linkProjections from '../../dsh-plugin-desktop/src/link-projections.ts'
@@ -764,6 +764,98 @@ it('migrates a Profile-installed IM bundle to Desktop’s bundled copy while pre
   } finally { stderr.mockRestore() }
 })
 
+it('migrates Profile-installed bundled optional plugins like Agent Bridge and Plugin Organize to Desktop’s copies while preserving enablement', () => {
+  const manager = profiles()
+  const dir = manager.ensure('desktop')
+  const agentBridge = '@agents-anywhere/dsh-agent-bridge'
+  const organize = '@agents-anywhere/dsh-organize'
+  saveOnDemand(dir, { [agentBridge]: '1.0.0', [organize]: '0.1.0' })
+  const pnpm = fakePnpm(manager.home)
+  const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+  try {
+    const profile = loadNextProfile(dir, manager.home, NEXT_PACKAGE, pnpm.invocation)
+    expect(pnpm.calls()).toEqual([{ args: ['--config.offline=true', 'remove', organize, agentBridge], cwd: realpathSync(dir) }])
+    const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
+    expect(manifest.dependencies).toEqual({})
+    expect(manifest.dsh.profile.bundles).toContain(agentBridge)
+    expect(manifest.dsh.profile.bundles).toContain(organize)
+    expect(existsSync(join(dir, 'node_modules', agentBridge))).toBe(false)
+    expect(existsSync(join(dir, 'node_modules', organize))).toBe(false)
+    expect(profile.layers.map(layer => layer.packageName)).toContain(agentBridge)
+    expect(profile.layers.map(layer => layer.packageName)).toContain(organize)
+    expect(stderr).toHaveBeenCalledWith(expect.stringContaining(`removed ${organize}, ${agentBridge} from Profile desktop`))
+  } finally { stderr.mockRestore() }
+})
+
+it('prunes orphaned local link symlinks for bundled optional plugins without touching the linked workspace', () => {
+  const manager = profiles()
+  const dir = manager.ensure('desktop')
+  const agentBridge = '@agents-anywhere/dsh-agent-bridge'
+  const linkedWorkspace = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-agent-bridge-local-')))
+  roots.push(linkedWorkspace)
+  mkdirSync(join(linkedWorkspace, 'lib'), { recursive: true })
+  writeFileSync(join(linkedWorkspace, 'package.json'), JSON.stringify({ name: agentBridge, version: '1.0.0', dsh: { bundle: { patch: './cordis.patch.yml' } } }))
+  writeFileSync(join(linkedWorkspace, 'cordis.patch.yml'), '[]\n')
+  writeFileSync(join(linkedWorkspace, 'lib', 'stdio.js'), 'export {}\n')
+
+  const linkNodeModules = (profileDir: string) => {
+    const scopeDir = join(profileDir, 'node_modules', '@agents-anywhere')
+    const binDir = join(profileDir, 'node_modules', '.bin')
+    mkdirSync(scopeDir, { recursive: true })
+    mkdirSync(binDir, { recursive: true })
+    symlinkSync(linkedWorkspace, join(scopeDir, 'dsh-agent-bridge'), 'junction')
+    symlinkSync(`../${agentBridge}/lib/stdio.js`, join(binDir, 'dsh-agent-bridge'))
+  }
+
+  // Case 1: pnpm remove drops the dependency from package.json but leaves hoisted link symlinks behind.
+  const manifestPath = join(dir, 'package.json')
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+  manifest.dependencies = { [agentBridge]: `link:${linkedWorkspace}` }
+  manifest.dsh.profile.bundles.push(agentBridge)
+  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2))
+  linkNodeModules(dir)
+
+  const keepSymlinkPnpmScript = join(manager.home, 'pnpm-keep-link.mjs')
+  const keepSymlinkRecord = join(manager.home, 'pnpm-keep-link.jsonl')
+  writeFileSync(keepSymlinkPnpmScript, [
+    "import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'",
+    'const args = process.argv.slice(2)',
+    "appendFileSync(process.env.FAKE_PNPM_RECORD, JSON.stringify({ args, cwd: process.cwd() }) + '\\n')",
+    "const manifest = JSON.parse(readFileSync('package.json', 'utf8'))",
+    "for (const name of args.slice(args.indexOf('remove') + 1)) delete manifest.dependencies[name]",
+    "writeFileSync('package.json', JSON.stringify(manifest, null, 2) + '\\n')",
+  ].join('\n'))
+  const keepSymlinkPnpm = { command: process.execPath, args: [keepSymlinkPnpmScript], env: { FAKE_PNPM_RECORD: keepSymlinkRecord } }
+  const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+  try {
+    const profile = loadNextProfile(dir, manager.home, NEXT_PACKAGE, keepSymlinkPnpm)
+    expect(lstatSync(join(dir, 'node_modules', agentBridge), { throwIfNoEntry: false })).toBeUndefined()
+    expect(lstatSync(join(dir, 'node_modules', '@agents-anywhere'), { throwIfNoEntry: false })).toBeUndefined()
+    expect(lstatSync(join(dir, 'node_modules', '.bin', 'dsh-agent-bridge'), { throwIfNoEntry: false })).toBeUndefined()
+    expect(existsSync(join(linkedWorkspace, 'lib', 'stdio.js'))).toBe(true)
+    expect(JSON.parse(readFileSync(manifestPath, 'utf8')).dsh.profile.bundles).toContain(agentBridge)
+    expect(profile.layers.map(layer => layer.packageName)).toContain(agentBridge)
+    expect(stderr).toHaveBeenCalledWith(expect.stringContaining(`removed ${agentBridge} from Profile desktop`))
+
+    // Case 2: package.json already lacks the dependency, while an orphaned symlink remains in node_modules.
+    const orphanDir = manager.create('orphan')
+    const orphanManifestPath = join(orphanDir, 'package.json')
+    const orphanManifest = JSON.parse(readFileSync(orphanManifestPath, 'utf8'))
+    orphanManifest.dsh.profile.bundles.push(agentBridge)
+    writeFileSync(orphanManifestPath, JSON.stringify(orphanManifest, null, 2))
+    linkNodeModules(orphanDir)
+    const cleanPnpm = fakePnpm(manager.home)
+
+    const orphanProfile = loadNextProfile(orphanDir, manager.home, NEXT_PACKAGE, cleanPnpm.invocation)
+    expect(cleanPnpm.calls()).toEqual([])
+    expect(lstatSync(join(orphanDir, 'node_modules', agentBridge), { throwIfNoEntry: false })).toBeUndefined()
+    expect(lstatSync(join(orphanDir, 'node_modules', '.bin', 'dsh-agent-bridge'), { throwIfNoEntry: false })).toBeUndefined()
+    expect(existsSync(join(linkedWorkspace, 'lib', 'stdio.js'))).toBe(true)
+    expect(orphanProfile.layers.map(layer => layer.packageName)).toContain(agentBridge)
+    expect(stderr).toHaveBeenCalledWith(expect.stringContaining(`removed ${agentBridge} from Profile orphan`))
+  } finally { stderr.mockRestore() }
+})
+
 it('still loads the Profile when pnpm cannot remove on-demand bundles of another DSH release', () => {
   const manager = profiles()
   const dir = manager.ensure('desktop')
@@ -818,4 +910,37 @@ it('leaves no Profile link into an archived installation and points the AA bridg
   loadNextProfile(dir, manager.home)
   expect(lstatSync(link).isSymbolicLink()).toBe(true)
   expect(JSON.parse(readFileSync(join(dir, 'desktop-next.cordis.patch.json'), 'utf8'))).toEqual([{ id: 'agents-anywhere-bridge-next', config: { dshHome: manager.home } }])
+})
+
+it('does not bundle Tokens Anywhere, retires stale built-in selections, and keeps user-installed copies across feature changes', () => {
+  const pkg = JSON.parse(readFileSync(NEXT_PACKAGE, 'utf8')) as {
+    dependencies?: Record<string, string>
+    dsh?: { optionalBundles?: string[] }
+  }
+  expect(pkg.dependencies?.[TOKENS_ANYWHERE_PACKAGE]).toBeUndefined()
+  expect(pkg.dsh?.optionalBundles ?? []).not.toContain(TOKENS_ANYWHERE_PACKAGE)
+
+  const manager = profiles()
+  const staleDir = manager.ensure('desktop')
+  const staleManifestPath = join(staleDir, 'package.json')
+  const staleManifest = JSON.parse(readFileSync(staleManifestPath, 'utf8'))
+  staleManifest.dsh.profile.bundles.push(TOKENS_ANYWHERE_PACKAGE)
+  writeFileSync(staleManifestPath, JSON.stringify(staleManifest))
+  const loadedStale = loadNextProfile(staleDir, manager.home)
+  expect(loadedStale.skippedBundles).toEqual([])
+  expect(JSON.parse(readFileSync(staleManifestPath, 'utf8')).dsh.profile.bundles).not.toContain(TOKENS_ANYWHERE_PACKAGE)
+  expect(readdirSync(join(manager.home, 'recovery'))).toHaveLength(1)
+
+  const installedDir = manager.create('installed')
+  const installedManifestPath = join(installedDir, 'package.json')
+  const installedManifest = JSON.parse(readFileSync(installedManifestPath, 'utf8'))
+  installedManifest.dependencies = { [TOKENS_ANYWHERE_PACKAGE]: '1.0.0' }
+  installedManifest.dsh.profile.bundles.push(TOKENS_ANYWHERE_PACKAGE)
+  writeFileSync(installedManifestPath, JSON.stringify(installedManifest))
+  manager.ensure('installed')
+  expect(JSON.parse(readFileSync(installedManifestPath, 'utf8')).dsh.profile.bundles).toContain(TOKENS_ANYWHERE_PACKAGE)
+  manager.setFeatures('installed', { remoteControl: true, market: false })
+  expect(JSON.parse(readFileSync(installedManifestPath, 'utf8')).dsh.profile.bundles).toContain(TOKENS_ANYWHERE_PACKAGE)
+  manager.finishOnboarding('installed', { features: { remoteControl: false, market: false, dshMarket: true }, computerUse: false })
+  expect(JSON.parse(readFileSync(installedManifestPath, 'utf8')).dsh.profile.bundles).toContain(TOKENS_ANYWHERE_PACKAGE)
 })

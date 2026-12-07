@@ -19,8 +19,6 @@ const nextDesktop = readJson('dsh-desktop-next/package.json')
 const nextReference = readJson('dsh-desktop-next/upstream-reference.json')
 const fabric = readJson('dsh-community-fabric/package.json')
 const market = readJson('dsh-community-market/package.json')
-const tokensAnywhere = readJson('dsh-tokens-anywhere/package.json')
-const agentBridge = readJson('dsh-agent-bridge/package.json')
 const upstreamPackage = readJson('deepseek-harness/package.json')
 
 if (stablePlugin.name !== 'dsh-plugin-desktop') fail('the stable Desktop workspace must retain dsh-plugin-desktop')
@@ -39,10 +37,8 @@ if (JSON.stringify(workspace.workspaces) !== JSON.stringify([
   'dsh-community-fabric',
   'dsh-community-market',
   'dsh-codex-signin',
-  'dsh-tokens-anywhere',
-  'dsh-agent-bridge',
 ])) {
-  fail('the root Yarn workspace must contain the desktop, community-fabric, community-market, dsh-tokens-anywhere, and Agent Bridge packages')
+  fail('the root Yarn workspace must contain the desktop, community-fabric, community-market, and dsh-codex-signin packages')
 }
 for (const [name, manifest] of [
   ['dsh-plugin-desktop', stablePlugin],
@@ -50,15 +46,11 @@ for (const [name, manifest] of [
   ['dsh-desktop-next', nextDesktop],
   ['dsh-community-fabric', fabric],
   ['dsh-community-market', market],
-  ['@agents-anywhere/dsh-tokens-anywhere', tokensAnywhere],
-  ['dsh-agent-bridge', agentBridge],
 ]) {
   if (manifest.packageManager !== undefined) fail(`${name} must inherit the root Yarn release`)
 }
 if (fabric.name !== 'dsh-community-fabric') fail('the Fabric workspace must own dsh-community-fabric')
 if (market.name !== 'dsh-community-market') fail('the market workspace must own dsh-community-market')
-if (tokensAnywhere.name !== '@agents-anywhere/dsh-tokens-anywhere') fail('the Tokens Anywhere workspace must own @agents-anywhere/dsh-tokens-anywhere')
-if (agentBridge.name !== '@agents-anywhere/dsh-agent-bridge') fail('the Agent Bridge workspace must publish as @agents-anywhere/dsh-agent-bridge')
 const claudePath = resolve(root, 'CLAUDE.md')
 const claudeStat = lstatSync(claudePath)
 // Windows checkouts materialize the symlink as a regular file holding the
@@ -82,12 +74,6 @@ for (const legacyFile of [
   'dsh-community-fabric/pnpm-workspace.yaml',
   'dsh-community-market/pnpm-lock.yaml',
   'dsh-community-market/pnpm-workspace.yaml',
-  'dsh-tokens-anywhere/pnpm-lock.yaml',
-  'dsh-tokens-anywhere/pnpm-workspace.yaml',
-  'dsh-agent-bridge/pnpm-lock.yaml',
-  'dsh-agent-bridge/pnpm-workspace.yaml',
-  'dsh-agent-bridge/yarn.lock',
-  'dsh-agent-bridge/.yarnrc.yml',
 ]) {
   if (existsSync(resolve(root, legacyFile))) fail(`${legacyFile} must not exist`)
 }
@@ -108,8 +94,6 @@ for (const [owner, manifest] of [
   ['next desktop', nextDesktop],
   ['fabric', fabric],
   ['market', market],
-  ['tokens anywhere', tokensAnywhere],
-  ['Agent Bridge', agentBridge],
 ]) {
   for (const field of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies', 'resolutions']) {
     for (const [name, range] of Object.entries(manifest[field] ?? {})) {
@@ -146,12 +130,6 @@ for (const [channel, plugin] of [['stable', stablePlugin], ['beta', betaPlugin],
     if (plugin.dependencies[name] !== metadata.runtimePackageVersion) {
       fail(`${plugin.name} ${name} must use the recorded ${channel} DSH runtime package family`)
     }
-  }
-}
-// Tokens Anywhere is built against Next's runtime; its specs check that its declared DSH range holds that release.
-for (const [name, version] of Object.entries(tokensAnywhere.devDependencies)) {
-  if ((name === '@deepseek-ai/dsh' || name.startsWith('@deepseek-ai/dsh-')) && version !== upstream.channels.next.runtimePackageVersion) {
-    fail(`${tokensAnywhere.name} ${name} must use the recorded next DSH runtime package family`)
   }
 }
 

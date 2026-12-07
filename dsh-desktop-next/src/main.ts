@@ -58,14 +58,14 @@ import { captureMainWindowState, FileMainWindowStateStore, fitMainWindowBounds, 
 import { BACKGROUND_ARGUMENT, DE_ELEVATED_ARGUMENT, ONBOARDING_ARGUMENT, RECOVERY_ARGUMENT, SAFE_ARGUMENT, relaunchApp, relaunchArguments } from './relaunch.ts'
 import { DESKTOP_RUNTIME_FILE, readInstalledPackageVersion, verifyPackagedRuntimeIdentity } from './runtime-tree.ts'
 import { createNativePermissions, installMediaPermissions } from './electron-permissions.ts'
-import { DATA_DIRECTORY_VARIABLE, dataDirectoryChange, dataDirectoryLocationFile, dataDirectoryLocationRoot, readDataDirectory, rememberDataDirectory, sameDirectory, validateDataDirectory } from './data-directory.ts'
+import { DATA_DIRECTORY_VARIABLE, dataDirectoryChange, dataDirectoryLocationFile, dataDirectoryLocationRoot, normalizeDataDirectoryInput, readDataDirectory, rememberDataDirectory, sameDirectory, validateDataDirectory } from './data-directory.ts'
 import { assertBackupLocation, backupDirectoryName, copyDataDirectory } from './data-backup.ts'
 import { maskSecrets } from './mask-secrets.ts'
 import { DesktopBrowserGuests } from './browser-guests.ts'
 import { PlatformLoginWindow } from './platform-login-window.ts'
 import { DesktopPlatformView, platformBounds } from './platform-view.ts'
 import { PLATFORM_IPC } from './platform-ipc.ts'
-import { ANYWHERE_LOGIN_PARTITION, DSH_URL_SCHEME, classifyAnywhereLoginRequest, deliverAnywhereCallback, isAnywhereLoginLink, isLocalSignIn } from './anywhere-login.ts'
+import { DSH_URL_SCHEME, isAnywhereLoginLink } from './anywhere-login.ts'
 import { NextUpdates } from './updates.ts'
 import { updateDownloadDirectory } from './update-downloads.ts'
 import { isWindowsPortableCopy } from './update-portable.ts'
@@ -181,6 +181,7 @@ let diagnosticsFile: string | undefined
 let recoveryNotice: NonNullable<DesktopState['recovery']>['notice']
 let recoveryStopping: Promise<void> | undefined
 let recoveryRequest: Promise<boolean | void> | undefined
+let pickingDataDirectory: Promise<string | null> | undefined
 /** Short delay so browser-initiated restarts reply over IPC/HTTP before the Host stops. */
 let deferredServiceRestart: ReturnType<typeof setTimeout> | undefined
 let pendingSettings: DesktopSettingsPage | undefined
@@ -322,8 +323,6 @@ const runtime = new NextDesktopRuntime({
     login: (request) => {
       if (quitting || !app.isReady()) return
       if (request.action === 'close') {
-        anywhereCallback = undefined
-        anywhereLogin.close()
         if (request.focus && !displayless) openMain()
         return
       }
@@ -331,9 +330,7 @@ const runtime = new NextDesktopRuntime({
         process.stdout.write(`${t('在浏览器中打开以登录', 'Open in a browser to sign in')}: ${request.url}\n`)
         return
       }
-      anywhereCallback = request.callback
-      anywhereLocal = isLocalSignIn(request.url)
-      anywhereLogin.open(request.url)
+      void shell.openExternal(request.url).catch(error => runtime.diagnostics.append(String(error), 'warn'))
     },
     // Shown in the file manager, not opened: the credentials document holds every provider's key.
     reveal: (file) => {
@@ -361,18 +358,6 @@ const platformLogin = new PlatformLoginWindow({
   BrowserWindow, session: partition => session.fromPartition(partition), host: () => runtime.auth,
   parent: () => mainWindow, title: () => t('登录 DeepSeek', 'Sign in to DeepSeek'), dark: () => currentThemeDark(),
   warn: error => runtime.diagnostics.append(String(error), 'warn'),
-})
-/** The Tokens Anywhere attempt the sign-in window serves: its redirect URI, and whether its pages are local. */
-let anywhereCallback: string | undefined
-let anywhereLocal = false
-const anywhereLogin = new PlatformLoginWindow({
-  BrowserWindow, session: partition => session.fromPartition(partition), host: () => runtime.auth,
-  parent: () => mainWindow, title: () => t('登录 Tokens Anywhere', 'Sign in to Tokens Anywhere'), dark: () => currentThemeDark(),
-  warn: error => runtime.diagnostics.append(String(error), 'warn'),
-  partition: ANYWHERE_LOGIN_PARTITION,
-  classify: (url, resourceType) => classifyAnywhereLoginRequest(url, resourceType, anywhereCallback, anywhereLocal),
-  deliver: url => deliverAnywhereCallback(url, anywhereCallback),
-  closedByUser: () => { anywhereCallback = undefined; runtime.anywhereLoginClosed() },
 })
 /** Whether Tokens Anywhere's link opened DSH and the Host has not heard yet: it may still be starting. */
 let anywhereLinkPending = process.argv.some(isAnywhereLoginLink)
@@ -1030,7 +1015,7 @@ async function openPath(path: string): Promise<void> { const error = await shell
 
 type CommandSource = 'app' | 'shell' | 'native' | 'web'
 
-async function command(value: unknown, source: CommandSource = 'app'): Promise<boolean | void> {
+async function command(value: unknown, source: CommandSource = 'app'): Promise<boolean | string | null | void> {
   if (!value || typeof value !== 'object' || !('type' in value)) throw new Error('Invalid Next command')
   const input = value as Record<string, unknown>
   const type = input.type
@@ -1041,23 +1026,29 @@ async function command(value: unknown, source: CommandSource = 'app'): Promise<b
     if (recoveryRequest !== undefined) return recoveryRequest
     const request = loggedCommand(input, type, source).finally(() => {
       if (recoveryRequest === request) recoveryRequest = undefined
-    })
+    }) as Promise<boolean | void>
     recoveryRequest = request
     return request
   }
   return loggedCommand(input, type, source)
 }
 
-async function loggedCommand(input: Record<string, unknown>, type: string, source: CommandSource): Promise<boolean | void> {
+async function loggedCommand(input: Record<string, unknown>, type: string, source: CommandSource): Promise<boolean | string | null | void> {
   // Each action replaces the previous action's failure notice; the failure recovery shows stays.
   runtime.actionFailure = ''
   const end = runtime.diagnostics.operation('electron.commands', type, { caller: source }, true)
   try { const result = await performCommand(input, type, source); end(); return result } catch (error) { end(error); throw error }
 }
 
-async function performCommand(input: Record<string, unknown>, type: string, source: CommandSource): Promise<boolean | void> {
+async function performCommand(input: Record<string, unknown>, type: string, source: CommandSource): Promise<boolean | string | null | void> {
   const web = source === 'web'
   if (type === 'confirm-lan') return confirmLanAccess()
+  if (type === 'pick-data-directory') {
+    if (web) throw new Error('Invalid Next command')
+    if (source === 'app' && (runtime.safeMode || runtime.recoveryMode)) throw new Error(t('安全模式和恢复模式下请使用恢复助手。', 'In Safe Mode or recovery mode, use the recovery assistant.'))
+    pickingDataDirectory ??= pickDataDirectory().finally(() => { pickingDataDirectory = undefined })
+    return pickingDataDirectory
+  }
   // Setup offers the choice before the Host starts; the change notification shows the icon at once.
   if (type === 'app-icon') { runtime.saveAppIcon(input.appIcon); return }
   if (type === 'controls') {
@@ -1248,8 +1239,11 @@ async function performCommand(input: Record<string, unknown>, type: string, sour
     if (type === 'open-backups') { privateDirectory(runtime.recovery.directory); await openPath(runtime.recovery.directory); return }
     if (type === 'change-data-directory' || type === 'backup-data-directory') {
       if (runtime.safeMode || runtime.recoveryMode) throw new Error(t('安全模式和恢复模式下请使用恢复助手。', 'In Safe Mode or recovery mode, use the recovery assistant.'))
-      if (type === 'change-data-directory') await changeDataDirectory(false)
-      else await backupDataDirectory()
+      if (type === 'change-data-directory') {
+        if (input.path !== undefined && typeof input.path !== 'string') throw new Error('Invalid data directory path')
+        return changeDataDirectory(false, input.path as string | undefined)
+      }
+      await backupDataDirectory()
       return
     }
     if (type === 'open-browser' || type === 'open-lan') { await shell.openExternal(runtime.browserLink(type === 'open-lan')); return }
@@ -1406,7 +1400,7 @@ async function performCommand(input: Record<string, unknown>, type: string, sour
     if (!runtime.safeMode && mainWindow) shellWindow?.close()
   } catch (error) {
     // A refused directory, a full disk, or a rejected browser service command is shown where the user acted; it is not a Host failure.
-    if (web || ['recovery-action', 'change-data-directory', 'backup-data-directory'].includes(type) || onboarding && (type === 'onboarding-complete' || type === 'onboarding-skip')) runtime.diagnostics.append(String(error), 'error')
+    if (web || ['recovery-action', 'change-data-directory', 'pick-data-directory', 'backup-data-directory'].includes(type) || onboarding && (type === 'onboarding-complete' || type === 'onboarding-skip')) runtime.diagnostics.append(String(error), 'error')
     else runtime.report(error)
     throw error
   } finally { runtime.busy = false; native.refresh() }
@@ -1605,6 +1599,11 @@ async function recoveryAction(input: Record<string, unknown>): Promise<void> {
     await changeDataDirectory(action === 'restore-default-data-directory')
     return
   }
+  if (action === 'apply-data-directory') {
+    if (typeof input.path !== 'string') throw new Error('Invalid data directory path')
+    await changeDataDirectory(false, input.path)
+    return
+  }
   if (action === 'factory-reset') {
     if (!await confirmed(t('重置当前数据目录并重启？', 'Reset the current data directory and restart?'),
       t('Profile、会话、设置和凭据将移入 recovery 备份目录，应用将重新初始化。', 'Profiles, sessions, settings and credentials will move to a recovery backup. The app will initialize again.'))) return
@@ -1686,34 +1685,50 @@ async function confirmDataDirectory(): Promise<boolean> {
   return false
 }
 
+async function pickDataDirectory(): Promise<string | null> {
+  const owner = raiseDialogOwner()
+  const options: OpenDialogOptions = { properties: ['openDirectory', 'createDirectory'] }
+  const selected = await pickOutsideProgramDirectory(async () => {
+    const choice = await (owner === undefined ? dialog.showOpenDialog(options) : dialog.showOpenDialog(owner, options))
+    return choice.canceled ? undefined : choice.filePaths[0]
+  }, choice => refusedProgramDirectoryOverlap('data', choice, program), overlap => chooseAgain('data', overlap, owner))
+  return selected && isAbsolute(selected) ? selected : null
+}
+
 /** Choose another data directory, or forget the in-app choice, for the next launch. No data moves. */
-async function changeDataDirectory(restoreDefault: boolean): Promise<void> {
+async function changeDataDirectory(restoreDefault: boolean, manualPath?: string): Promise<boolean> {
   let target = dataLocation.fallback
   if (!restoreDefault) {
-    const owner = raiseDialogOwner()
-    const options: OpenDialogOptions = { properties: ['openDirectory', 'createDirectory'] }
-    const selected = await pickOutsideProgramDirectory(async () => {
-      const choice = await (owner === undefined ? dialog.showOpenDialog(options) : dialog.showOpenDialog(owner, options))
-      return choice.canceled ? undefined : choice.filePaths[0]
-    }, choice => refusedProgramDirectoryOverlap('data', choice, program), overlap => chooseAgain('data', overlap, owner))
-    if (!selected || !isAbsolute(selected)) return
-    target = selected
+    if (manualPath !== undefined) {
+      target = normalizeDataDirectoryInput(manualPath)
+      const overlap = refusedProgramDirectoryOverlap('data', target, program)
+      if (overlap !== undefined) {
+        const refusal = programDirectoryRefusal('data', overlap, program, language())
+        throw new Error(`${refusal.message}：${refusal.detail.split('\n\n')[0]}`)
+      }
+    } else {
+      const selected = await pickDataDirectory()
+      if (!selected) return false
+      target = selected
+    }
   }
-  const destination = validateDataDirectory(target, home, dataLocation.fallback)
+  const destination = validateDataDirectory(target, home, dataLocation.fallback, { create: false })
   // A broken choice is replaced through a restart, which also leaves recovery.
   if (sameDirectory(destination, home) && !dataLocation.error) {
     // The directory stays; restoring the default only forgets how it was chosen.
     if (restoreDefault && dataSource === 'desktop') { rmSync(locationFile, { force: true }); dataSource = environmentHome ? 'environment' : 'default' }
-    return
+    return false
   }
   if (!await confirmed(t('切换数据目录并重启？', 'Change data directory and restart?'),
-    t(`新目录：${destination}。原目录的数据会保留，不会自动迁移。`, `New directory: ${destination}. Existing data remains in its original directory and is not moved.`))) return
+    t(`新目录：${destination}。原目录的数据会保留，不会自动迁移。`, `New directory: ${destination}. Existing data remains in its original directory and is not moved.`))) return false
+  privateDirectory(destination)
   // Forgetting the choice lets DSH_DESKTOP_NEXT_HOME or the default apply again.
   if (restoreDefault) rmSync(locationFile, { force: true })
   else atomicJson(locationFile, { home: destination })
   rememberLaunchDirectory(destination)
   relaunch = relaunchArguments(process.argv.slice(1), false, false)
   quitWithoutConfirmation()
+  return true
 }
 
 /** Copy the data directory while the Host is stopped; the Host starts again even when copying fails. */
@@ -2232,7 +2247,6 @@ function shutDown(): void {
   }
   native.close()
   platformLogin.close()
-  anywhereLogin.close()
   const updatesDone = runtime.diagnostics.operation('electron', 'updates.dispose')
   const recoveryDone = runtime.diagnostics.operation('electron', 'recovery.dispose')
   // Clears the Platform page's sign-in before exit or an installer handoff; a failed cleanup is recorded,

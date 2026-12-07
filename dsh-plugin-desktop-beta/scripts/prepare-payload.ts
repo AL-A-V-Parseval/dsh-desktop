@@ -6,7 +6,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { satisfies } from 'semver'
-import { nextRuntimeFileExclusion, nextRuntimePackageExclusion, type NextPackagingTarget, type RuntimePackageConstraints } from './runtime-file-policy.ts'
+import { isOptionalPackagedPeer, nextRuntimeFileExclusion, nextRuntimePackageExclusion, type NextPackagingTarget, type RuntimePackageConstraints } from './runtime-file-policy.ts'
 import { nextPackagingTarget, nextPayloadRelease, PAYLOAD_DIR, verifyNextPayload } from './packaged-payload.ts'
 import type { MacPackageArch } from './mac-runtime.ts'
 import { DESKTOP_RUNTIME_FILE, physicalPayload, sealPayloadAsync, type DesktopRuntimeDescriptor } from '../src/runtime-tree.ts'
@@ -123,7 +123,7 @@ export function collectProductionClosure(desktopRoot: string, target = nextPacka
     const optionalPeers = manifest.peerDependenciesMeta ?? {}
     const optional = Object.keys(manifest.optionalDependencies ?? {})
     const required = [...Object.keys(manifest.dependencies ?? {}).filter(name => !optional.includes(name)),
-      ...Object.keys(manifest.peerDependencies ?? {}).filter(name => optionalPeers[name]?.optional !== true)]
+      ...Object.keys(manifest.peerDependencies ?? {}).filter(name => optionalPeers[name]?.optional !== true && !isOptionalPackagedPeer(manifest.name, name))]
     // A workspace package sits at the payload root, away from the tree that holds its development peers.
     const rootPeers = dependentDestination !== undefined && !dependentDestination.includes('/node_modules/') && installedPlacement(real) === undefined
       ? Object.keys(manifest.peerDependencies ?? {}).filter(name => manifest.dependencies?.[name] === undefined)
@@ -340,7 +340,7 @@ if (process.argv[1] !== undefined && fileURLToPath(import.meta.url) === resolve(
   if (platform === 'darwin' || platform === 'win32') {
     if (platform !== process.platform) throw new Error(`Building the Office frame receiver for ${platform} requires a ${platform} builder`)
     const { buildDesktopTextures } = await import('../../scripts/build-desktop-textures.mjs')
-    await buildDesktopTextures(desktopRoot, target.archs)
+    await buildDesktopTextures(desktopRoot, target.archs, { optional: false })
   }
   await preparePayload({
     desktopRoot, output: join(desktopRoot, ...PAYLOAD_DIR.split('/')),

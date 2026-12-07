@@ -114,9 +114,6 @@ jobs:
             yarn-${{ runner.os }}-${{ runner.arch }}-
       - if: needs.changes.outputs.scope != 'docs'
         run: yarn install --immutable
-      - name: Check the Agent Bridge
-        if: needs.changes.outputs.scope == 'agent-bridge'
-        run: yarn workspace @agents-anywhere/dsh-agent-bridge check
       - name: Save Yarn cache
         if: needs.changes.outputs.scope != 'docs' && github.event_name != 'pull_request' && steps.yarn-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
@@ -225,7 +222,7 @@ jobs:
             yarn-${{ runner.os }}-${{ runner.arch }}-
       # Install only the selected channel and the shared packaging workspaces before hashing runtime inputs.
       - name: Install the packaging workspaces
-        run: yarn workspaces focus ${{ env.DSH_WINDOWS_WORKSPACE }} dsh-plugin-desktop dsh-community-market @agents-anywhere/dsh-tokens-anywhere
+        run: yarn workspaces focus ${{ env.DSH_WINDOWS_WORKSPACE }} dsh-plugin-desktop dsh-community-market
       - name: Resolve packaging cache inputs
         id: packaging-inputs
         run: |
@@ -365,7 +362,7 @@ jobs:
       # Packaging needs Beta, the Stable scripts Beta imports and the market build. Focusing on them
       # skips Next's dependency tree, about a third of a full install.
       - name: Install the packaging workspaces
-        run: yarn workspaces focus dsh-plugin-desktop-beta dsh-plugin-desktop dsh-community-market @agents-anywhere/dsh-tokens-anywhere
+        run: yarn workspaces focus dsh-plugin-desktop-beta dsh-plugin-desktop dsh-community-market
       - name: Resolve packaging cache inputs
         id: packaging-inputs
         run: |
@@ -449,7 +446,7 @@ jobs:
       # Packaging needs Beta, the Stable scripts Beta imports and the market build. Focusing on them
       # skips Next's dependency tree, about a third of a full install.
       - name: Install the packaging workspaces
-        run: yarn workspaces focus dsh-plugin-desktop-beta dsh-plugin-desktop dsh-community-market @agents-anywhere/dsh-tokens-anywhere
+        run: yarn workspaces focus dsh-plugin-desktop-beta dsh-plugin-desktop dsh-community-market
       - name: Resolve packaging cache inputs
         id: packaging-inputs
         run: |

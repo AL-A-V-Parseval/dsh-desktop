@@ -16,7 +16,10 @@ test('the promoted framework owns default Linux workflows without renaming compa
   assert.equal(policy.legacy.workspace, 'dsh-plugin-desktop')
   assert.equal(policy.legacy.status, 'retired')
   assert.equal(policy.legacy.lastRelease, 'v2.0.18-linux.1')
-  for (const command of ['dev', 'start', 'package:dir', 'dist:linux']) {
+  assert.ok(root.scripts.dev.includes(`workspace ${policy.workspace} build:dev`))
+  assert.ok(root.scripts.dev.endsWith(`node ${policy.workspace}/scripts/start.mjs`))
+  assert.ok(!root.scripts.dev.includes(`workspace ${policy.legacy.workspace} `))
+  for (const command of ['start', 'package:dir', 'dist:linux']) {
     assert.ok(root.scripts[command].endsWith(`workspace ${policy.workspace} ${command}`), command)
     assert.ok(!root.scripts[command].includes(`workspace ${policy.legacy.workspace} `), command)
   }

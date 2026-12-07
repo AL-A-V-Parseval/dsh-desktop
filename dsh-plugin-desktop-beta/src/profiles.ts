@@ -1,6 +1,6 @@
 /** Next-owned profile state. Recovery works without importing any user plugin. */
 import { spawnSync } from 'node:child_process'
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, symlinkSync, unlinkSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, symlinkSync, unlinkSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -36,7 +36,7 @@ export const BUNDLED_PLUGIN_PACKAGES = Object.freeze(['dsh-plugin-subscriptions'
 export const OFFICIAL_MARKET_PACKAGE = '@deepseek-ai/dsh-experimental-plugin-market-bundle'
 
 /** Legacy shell shape, now projected from the standard Profile bundle selection. */
-export interface Features { remoteControl: boolean; market: boolean; dshMarket?: boolean; officialMarket?: boolean; tokensAnywhere?: boolean }
+export interface Features { remoteControl: boolean; market: boolean; dshMarket?: boolean; officialMarket?: boolean }
 export interface OnboardingChoices { features: Features; computerUse: boolean }
 export const DEFAULT_FEATURES: Readonly<Features> = { remoteControl: false, market: false }
 
@@ -55,11 +55,10 @@ interface ProfileManifest {
 }
 
 function applyFeatures(manifest: ProfileManifest, features: Features): void {
-  const optional = [AA_PACKAGE, TOKENS_ANYWHERE_PACKAGE, COMMUNITY_MARKET_PACKAGE, DSH_MARKET_PACKAGE, OFFICIAL_MARKET_PACKAGE]
+  const optional = [AA_PACKAGE, COMMUNITY_MARKET_PACKAGE, DSH_MARKET_PACKAGE, OFFICIAL_MARKET_PACKAGE]
   manifest.dsh.profile.bundles = [...manifest.dsh.profile.bundles.filter(name => !optional.includes(name)),
     ...(features.market ? [COMMUNITY_MARKET_PACKAGE] : []), ...(features.dshMarket ? [DSH_MARKET_PACKAGE] : []),
-    ...(features.officialMarket ? [OFFICIAL_MARKET_PACKAGE] : []), ...(features.remoteControl ? [AA_PACKAGE] : []),
-    ...(features.tokensAnywhere ? [TOKENS_ANYWHERE_PACKAGE] : [])]
+    ...(features.officialMarket ? [OFFICIAL_MARKET_PACKAGE] : []), ...(features.remoteControl ? [AA_PACKAGE] : [])]
   manifest.dsh.desktopNextPlugins = 1
 }
 
@@ -77,14 +76,12 @@ export function parseFeatures(value: unknown): Features {
   if (typeof features.remoteControl !== 'boolean' || typeof features.market !== 'boolean'
     || (features.dshMarket !== undefined && typeof features.dshMarket !== 'boolean')
     || (features.officialMarket !== undefined && typeof features.officialMarket !== 'boolean')
-    || (features.tokensAnywhere !== undefined && typeof features.tokensAnywhere !== 'boolean')
-    || Object.keys(features).some(key => !['remoteControl', 'market', 'dshMarket', 'officialMarket', 'tokensAnywhere'].includes(key))) throw new Error('Invalid Next features')
+    || Object.keys(features).some(key => !['remoteControl', 'market', 'dshMarket', 'officialMarket'].includes(key))) throw new Error('Invalid Next features')
   return {
     remoteControl: features.remoteControl,
     market: features.market,
     ...(features.dshMarket ? { dshMarket: true } : {}),
     ...(features.officialMarket ? { officialMarket: true } : {}),
-    ...(features.tokensAnywhere ? { tokensAnywhere: true } : {}),
   }
 }
 
@@ -149,6 +146,7 @@ export class NextProfiles {
     } else this.setFeatures(name, DEFAULT_FEATURES)
     this.migrateSchedule(name)
     this.retireUpstreamBundles(name)
+    this.retireUnbundledTokensAnywhere(name)
     return dir
   }
   create(name: string): string {
@@ -159,6 +157,7 @@ export class NextProfiles {
     this.setFeatures(name, DEFAULT_FEATURES)
     this.migrateSchedule(name)
     this.retireUpstreamBundles(name)
+    this.retireUnbundledTokensAnywhere(name)
     return dir
   }
   /** Remove obsolete upstream bundle selections after a recovery backup; keep all user patches. */
@@ -171,14 +170,25 @@ export class NextProfiles {
     manifest.dsh.profile.bundles = bundles
     atomicJson(join(this.directory(name), 'package.json'), manifest)
   }
+  /** Drop a stale built-in Tokens Anywhere selection if the Profile did not install it locally. */
+  private retireUnbundledTokensAnywhere(name: string): void {
+    const dir = this.directory(name)
+    const manifest = this.manifest(name)
+    if (!manifest.dsh.profile.bundles.includes(TOKENS_ANYWHERE_PACKAGE)) return
+    const dependencies = isRecord(manifest.dependencies) ? manifest.dependencies : {}
+    if (Object.hasOwn(dependencies, TOKENS_ANYWHERE_PACKAGE)
+      || existsSync(join(dir, 'node_modules', TOKENS_ANYWHERE_PACKAGE, 'package.json'))) return
+    new NextRecovery(this).backup(name, 'before-unbundled-tokens-anywhere-retirement')
+    manifest.dsh.profile.bundles = manifest.dsh.profile.bundles.filter(bundle => bundle !== TOKENS_ANYWHERE_PACKAGE)
+    atomicJson(join(dir, 'package.json'), manifest)
+  }
   features(name: string): Features {
     const manifest = this.manifest(name)
     if (manifest.dsh.desktopNextPlugins === 1 || !manifest.dsh.profile.bundles.includes('dsh-plugin-desktop-beta')) {
       const bundles = manifest.dsh.profile.bundles
       return { remoteControl: bundles.includes(AA_PACKAGE), market: bundles.includes(COMMUNITY_MARKET_PACKAGE),
         ...(bundles.includes(DSH_MARKET_PACKAGE) ? { dshMarket: true } : {}),
-        ...(bundles.includes(OFFICIAL_MARKET_PACKAGE) ? { officialMarket: true } : {}),
-        ...(bundles.includes(TOKENS_ANYWHERE_PACKAGE) ? { tokensAnywhere: true } : {}) }
+        ...(bundles.includes(OFFICIAL_MARKET_PACKAGE) ? { officialMarket: true } : {}) }
     }
     const file = join(this.directory(name), 'desktop-next.features.json')
     const text = readPrivateFile(file)
@@ -248,7 +258,6 @@ export class NextProfiles {
       ...this.features(name),
       dshMarket: manifest.dsh.profile.bundles.includes(DSH_MARKET_PACKAGE),
       officialMarket: manifest.dsh.profile.bundles.includes(OFFICIAL_MARKET_PACKAGE),
-      tokensAnywhere: manifest.dsh.profile.bundles.includes(TOKENS_ANYWHERE_PACKAGE),
     })
   }
   /**
@@ -292,16 +301,18 @@ export class NextProfiles {
    * @param runtimeVersion - The DSH release this installation runs.
    * @returns The bundles removed; empty when none was installed for another release.
    */
-  removeStaleOnDemandBundles(name: string, pnpm: ProfilePnpmInvocation, runtimeVersion = getDshRuntimeVersion()): string[] {
+  removeStaleOnDemandBundles(name: string, pnpm: ProfilePnpmInvocation, runtimeVersion = getDshRuntimeVersion(), installAnchor = NEXT_PACKAGE): string[] {
     const dir = this.directory(name)
     const declared = this.manifest(name).dependencies
     const dependencies = isRecord(declared) ? declared : {}
     // Bundles that Desktop now ships as installation optionalBundles must leave the Profile's own
-    // dependencies so the Host loads the single bundled copy (avoiding duplicate im-core instances),
+    // dependencies so the Host loads the single bundled copy (avoiding duplicate instances),
     // while preserving the user's bundle enablement in `dsh.profile.bundles`.
-    const movedToBundled = OFFICIAL_IM_BUNDLE !== undefined && Object.hasOwn(dependencies, OFFICIAL_IM_BUNDLE)
-      ? [OFFICIAL_IM_BUNDLE]
-      : []
+    const bundled = new Set([
+      ...OFFICIAL_IM_BUNDLE === undefined ? [] : [OFFICIAL_IM_BUNDLE],
+      ...bundledOptionalBundles(installAnchor),
+    ])
+    const movedToBundled = [...bundled].filter(bundle => Object.hasOwn(dependencies, bundle))
     const stale = PROFILE_VERSIONED_BUNDLES.filter((bundle) => {
       if (movedToBundled.includes(bundle) || !Object.hasOwn(dependencies, bundle)) return false
       // The installed copy decides; a dependency pnpm never placed keeps the exact version it was saved with.
@@ -311,18 +322,21 @@ export class NextProfiles {
       return version !== runtimeVersion
     })
     const toRemove = [...movedToBundled, ...stale]
-    if (toRemove.length === 0) return []
-    const run = spawnSync(pnpm.command, [...pnpm.args, '--config.offline=true', 'remove', ...toRemove], {
-      cwd: dir, env: { ...process.env, ...pnpm.env }, encoding: 'utf8', timeout: ON_DEMAND_REMOVAL_TIMEOUT_MS, windowsHide: true,
-    })
-    if (run.error !== undefined) throw run.error
-    if (run.status !== 0) throw new Error(`pnpm remove exited with ${String(run.status)}: ${`${run.stdout}${run.stderr}`.trim().slice(-2_000)}`)
-    if (stale.length > 0) {
-      const manifest = this.manifest(name)
-      manifest.dsh.profile.bundles = manifest.dsh.profile.bundles.filter(bundle => !stale.includes(bundle))
-      atomicJson(join(dir, 'package.json'), manifest)
+    if (toRemove.length > 0) {
+      const run = spawnSync(pnpm.command, [...pnpm.args, '--config.offline=true', 'remove', ...toRemove], {
+        cwd: dir, env: { ...process.env, ...pnpm.env }, encoding: 'utf8', timeout: ON_DEMAND_REMOVAL_TIMEOUT_MS, windowsHide: true,
+      })
+      if (run.error !== undefined) throw run.error
+      if (run.status !== 0) throw new Error(`pnpm remove exited with ${String(run.status)}: ${`${run.stdout}${run.stderr}`.trim().slice(-2_000)}`)
+      if (stale.length > 0) {
+        const manifest = this.manifest(name)
+        manifest.dsh.profile.bundles = manifest.dsh.profile.bundles.filter(bundle => !stale.includes(bundle))
+        atomicJson(join(dir, 'package.json'), manifest)
+      }
     }
-    return toRemove
+    const currentDeps = this.manifest(name).dependencies
+    const orphaned = pruneOrphanedBundledLinks(dir, isRecord(currentDeps) ? currentDeps : {}, bundled)
+    return [...toRemove, ...orphaned.filter(bundle => !toRemove.includes(bundle))]
   }
   /**
    * Repair a Profile as upstream Desktop's plugin recovery does, after a complete backup: the Profile
@@ -354,6 +368,48 @@ export class NextProfiles {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function bundledOptionalBundles(installAnchor: string): string[] {
+  try {
+    const manifest = JSON.parse(readFileSync(installAnchor, 'utf8')) as {
+      dependencies?: Record<string, unknown>
+      dsh?: { optionalBundles?: unknown }
+    }
+    const deps = isRecord(manifest.dependencies) ? manifest.dependencies : {}
+    const optional = Array.isArray(manifest.dsh?.optionalBundles) ? manifest.dsh.optionalBundles : []
+    return optional.filter((bundle): bundle is string => typeof bundle === 'string' && Object.hasOwn(deps, bundle))
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Remove stale symlinks that `pnpm remove` leaves behind in a hoisted `node_modules` tree when a bundled
+ * optional plugin had been linked from a local checkout (`link:...`), so it no longer shadows the built-in copy.
+ */
+function pruneOrphanedBundledLinks(dir: string, dependencies: Record<string, unknown>, bundled: ReadonlySet<string>): string[] {
+  const pruned: string[] = []
+  const binDir = join(dir, 'node_modules', '.bin')
+  for (const bundle of bundled) {
+    if (Object.hasOwn(dependencies, bundle)) continue
+    const entryPath = join(dir, 'node_modules', ...bundle.split('/'))
+    if (!lstatSync(entryPath, { throwIfNoEntry: false })?.isSymbolicLink()) continue
+    unlinkSync(entryPath)
+    if (bundle.includes('/')) {
+      try { rmdirSync(dirname(entryPath)) } catch { /* keep non-empty scope directory */ }
+    }
+    try {
+      for (const binName of readdirSync(binDir)) {
+        const binPath = join(binDir, binName)
+        if (!lstatSync(binPath, { throwIfNoEntry: false })?.isSymbolicLink()) continue
+        const target = readlinkSync(binPath).replaceAll('\\', '/')
+        if (target.startsWith(`../${bundle}/`)) unlinkSync(binPath)
+      }
+    } catch { /* no .bin directory */ }
+    pruned.push(bundle)
+  }
+  return pruned
 }
 
 /**
@@ -421,9 +477,9 @@ function bundledPluginLayers(installAnchor: string, projectDir: string, present:
  * packages (see {@link NextProfiles.removeStaleOnDemandBundles}). A failed removal must not keep the Host from
  * starting; the next launch retries.
  */
-function retireStaleOnDemandBundles(manager: NextProfiles, name: string, pnpm: ProfilePnpmInvocation): void {
+function retireStaleOnDemandBundles(manager: NextProfiles, name: string, pnpm: ProfilePnpmInvocation, installAnchor = NEXT_PACKAGE): void {
   try {
-    const removed = manager.removeStaleOnDemandBundles(name, pnpm)
+    const removed = manager.removeStaleOnDemandBundles(name, pnpm, undefined, installAnchor)
     if (removed.length > 0) {
       process.stderr.write(`dsh-plugin-desktop-beta: removed ${removed.join(', ')} from Profile ${name}: installed for another DSH release than ${getDshRuntimeVersion()}; reinstall from its plugin page for this release\n`)
     }
@@ -441,7 +497,7 @@ export function loadNextProfile(projectDir: string, home: string, installAnchor 
   if (manager.directory(basename(projectDir)) !== resolve(projectDir)) throw new Error('Profile must belong to Next home')
   manager.ensure(basename(projectDir))
   retireLinkProjections(projectDir)
-  if (pnpm !== undefined) retireStaleOnDemandBundles(manager, basename(projectDir), pnpm)
+  if (pnpm !== undefined) retireStaleOnDemandBundles(manager, basename(projectDir), pnpm, installAnchor)
   // Upstream bundle discovery walks physical node_modules before installing its
   // runtime resolver. Project only this application's bundle, not its dependency
   // tree; the runtime resolver owns all other package fallbacks. No

@@ -158,6 +158,16 @@ corepack yarn package:dir
 
 Builds require Node.js `^22.19.0` or `>=24.0.0`, Corepack and root Yarn `4.18.0`. Root build/start entry points prepare the latest Market and official AA; commit generated dependencies, provenance and lockfile together. The old `pinned` parameter is retired. For development: `corepack yarn dev`. See [`CONTRIBUTING.en.md`](CONTRIBUTING.en.md) for boundaries.
 
+For faster local iteration without refreshing `dshmarket` and Agents Anywhere on every run, use `corepack yarn fast:dev` (`fast:dev:beta` for Beta, `fast:dev:next` for Next, `fast:dev:stable` for legacy Desktop) and `corepack yarn fast:build`. Use `corepack yarn check` for the headless gate. The [architecture](docs/architecture.en.md) and package [`README`](dsh-plugin-desktop/README.md) describe the full build, test, and release boundaries. See [CONTRIBUTING.en.md](CONTRIBUTING.en.md) for how to contribute.
+
+### Local development and native toolchains (Windows / macOS)
+
+Beta and Next compile 3 Node-API 8 shared-texture addons (`shared-texture-hop`, `shared-texture-ingress`, `frame-forwarding`) from the pinned upstream checkout for native Office read-only preview (cached under `.desktop-build/textures-cache/` in each workspace).
+
+- **Windows full builds / checks / packaging**: `corepack yarn build`, `corepack yarn check`, and Windows packaging (`corepack yarn dist:win*`) require **Visual Studio 2022 Build Tools** (or Visual Studio) with the **"Desktop development with C++"** workload (`Microsoft.VisualStudio.Workload.VCTools`, architecture component `Microsoft.VisualStudio.Component.VC.Tools.x86.x64` for x64 or `Microsoft.VisualStudio.Component.VC.Tools.ARM64` for arm64, and a Windows 10/11 SDK). Windows installer and portable packaging also require the **.NET 10 SDK** to publish the official Windows Computer Use helper.
+- **macOS**: full builds use `clang++` from Xcode Command Line Tools.
+- **Local `dev` launches on Windows / macOS**: `corepack yarn dev` (as well as `dev:beta`, `dev:next`, and `fast:dev*`) compiles and caches the shared-texture addons when the C++ toolchain is present; if MSVC or Xcode Command Line Tools is missing, `dev` warns and continues launching (Office preview falls back to PDF and spreadsheet previews). Similarly, Windows `dev` launches skip the official Windows Computer Use helper when the .NET 10 SDK is absent. Legacy Desktop (`dsh-plugin-desktop` / `dev:stable`) does not build shared-texture addons.
+
 ## Known limitations
 
 - This fork releases and validates Linux x64 installers only. For Windows / macOS use the [upstream project](https://github.com/anywhere-labs/deepseek-harness-desktop).

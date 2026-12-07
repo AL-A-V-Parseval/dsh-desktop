@@ -519,6 +519,11 @@ it('seeds PluginControls, RemoteControlSettings, and ComputerUseSettings from th
   expect(marketSwitch.props.checked).toBe(true)
   expect(marketSwitch.props.disabled).toBe(false)
 
+  const remoteCard = nodes(tree).find(
+    node => typeof node.type === 'function' && node.type.name === 'PluginCard' && node.props.title === '远程控制',
+  )!
+  expect(typeof remoteCard.props.icon.type === 'function' && remoteCard.props.icon.type.name).toBe('BundleArtwork')
+  expect(typeof remoteCard.props.icon.props.fallback?.type === 'function' && remoteCard.props.icon.props.fallback.type.name).toBe('RemoteControlPluginArtwork')
   const remoteNode = render(component(tree, 'RemoteControlSettings')!)
   const remoteSwitch = nodes(remoteNode).find(node => node.type === 'input' && node.props.label === '启用远程控制')!
   expect(remoteSwitch.props.checked).toBe(true)
@@ -711,35 +716,54 @@ it('reads the dshmarket download region from its status route, so quick configur
   expect(nodes(Dialog(dialogProps)).filter(node => node.props.role === 'alert')).toEqual([])
 })
 
-it('keeps the built-in Tokens Anywhere bundle hidden from the lower list while overview can open its detail and toggle it', () => {
+it('hides the uninstall button on installation-shipped bundles even when installed is true while keeping it on profile bundles', () => {
   const app = fixture()
-  const tokens = {
-    name: '@agents-anywhere/dsh-tokens-anywhere',
-    enabled: false,
-    installed: false,
+  const bundled = {
+    name: '@agents-anywhere/dsh-agent-bridge',
+    enabled: true,
+    installed: true,
     optional: true,
     official: true,
-    removable: false,
     availability: 'installation',
+    removable: false,
     version: '1.0.0',
-    meta: { title: { zh: 'Tokens Anywhere', en: 'Tokens Anywhere' }, description: { zh: 'desc', en: 'desc' } },
+    description: 'Agent Bridge',
     rows: [],
   }
-  app.state.packages.push(tokens as any)
-  app.ledger.hiddenBundles.add(tokens.name)
+  const userRemovable = {
+    name: 'user-removable-plugin',
+    enabled: true,
+    installed: true,
+    optional: false,
+    official: false,
+    availability: 'profile',
+    removable: true,
+    version: '1.0.0',
+    description: 'User plugin',
+    rows: [],
+  }
+  const userReadOnly = {
+    ...userRemovable,
+    name: 'user-readonly-plugin',
+    removable: false,
+  }
+  app.state.packages.push(bundled, userRemovable, userReadOnly)
+  app.ledger.hiddenBundles.add(bundled.name)
 
-  const list = app.page()
-  expect(groups(list)).toEqual(['extensions'])
-  expect(cardCount(list)).toBe(1)
+  app.page()
+  app.overview().onOpenBundle(bundled.name)
+  const bundledTop = component(render(component(app.page(), 'PackageDetail')!), 'DetailTop')!
+  expect(nodes(bundledTop.props.actions).find(node => node.props['aria-label'] === 'uninstallLabel')).toBeUndefined()
 
-  app.overview().onOpenBundle(tokens.name)
-  const detail = component(app.page(), 'PackageDetail')!
-  expect(detail.props.pkg.name).toBe(tokens.name)
-  const body = render(detail)
-  expect(nodes(body).some(node => node.props.children === 'statusNotInstalled')).toBe(false)
-  const top = component(body, 'DetailTop')!
-  const toggle = switchOf(component(top.props.actions, 'EnableSwitch')!)
-  expect(toggle.props.disabled).toBe(false)
-  toggle.props.onChange(true)
-  expect(app.setEnabled).toHaveBeenCalledWith(tokens.name, true)
+  app.actions.setView({ kind: 'package', name: userRemovable.name })
+  const removableTop = component(render(component(app.page(), 'PackageDetail')!), 'DetailTop')!
+  const removableUninstall = nodes(removableTop.props.actions).find(node => node.props['aria-label'] === 'uninstallLabel')
+  expect(removableUninstall).toBeDefined()
+  expect(removableUninstall!.props.disabled).toBe(false)
+
+  app.actions.setView({ kind: 'package', name: userReadOnly.name })
+  const readOnlyTop = component(render(component(app.page(), 'PackageDetail')!), 'DetailTop')!
+  const readOnlyUninstall = nodes(readOnlyTop.props.actions).find(node => node.props['aria-label'] === 'uninstallLabel')
+  expect(readOnlyUninstall).toBeDefined()
+  expect(readOnlyUninstall!.props.disabled).toBe(true)
 })
