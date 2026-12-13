@@ -14,7 +14,7 @@ import { pluginMarketPatch } from './profile-plugin-market.ts'
 import { RETIRED_SCHEDULE_BUNDLE, retiredSchedulePatch } from './profile-schedule.ts'
 import { removeLinkProjectionsSafely } from '../../dsh-plugin-desktop/src/link-projections.ts'
 import { insideArchive, unpackedPath } from './asar-archive-policy.ts'
-import { PROFILE_VERSIONED_BUNDLES, PROFILE_TEMPLATES, RETIRED_PROFILE_BUNDLES, profileOverlays } from './upstream-family.ts'
+import { PROFILE_VERSIONED_BUNDLES, PROFILE_TEMPLATES, RENAMED_PROFILE_BUNDLES, RETIRED_PROFILE_BUNDLES, profileOverlays } from './upstream-family.ts'
 import { OFFICIAL_IM_BUNDLE } from './upstream-family-labels.ts'
 
 export const NEXT_PACKAGE = fileURLToPath(new URL('../package.json', import.meta.url))
@@ -24,6 +24,7 @@ const NEXT_BUNDLE_PATCH = fileURLToPath(new URL('../cordis.patch.yml', import.me
 const ON_DEMAND_REMOVAL_TIMEOUT_MS = 30_000
 export const AA_PACKAGE = '@agents-anywhere/dsh-bridge-next'
 export const TOKENS_ANYWHERE_PACKAGE = '@agents-anywhere/dsh-tokens-anywhere'
+export const AGENT_BRIDGE_PACKAGE = '@agents-anywhere/dsh-agent-bridge'
 export const COMMUNITY_MARKET_PACKAGE = 'dsh-community-market'
 export const DSH_MARKET_PACKAGE = 'dshmarket'
 /**
@@ -48,6 +49,10 @@ interface ProfileManifest {
      * rc.2 optional bundle, 2 retired that bundle once upstream removed it.
      */
     desktopNextScheduleBundle?: number
+    /** One-time marker recording that Tokens Anywhere was enabled by default on desktop startup. */
+    desktopNextTokensAnywhereDefault?: number
+    /** One-time marker recording that Agent Bridge was enabled by default on desktop startup. */
+    desktopNextAgentBridgeDefault?: number
     desktopNextOnboarding?: { version: number; outcome: 'completed' | 'skipped'; accountPending?: boolean }
     profile: { bundles: string[] }
   }
@@ -146,7 +151,6 @@ export class NextProfiles {
     } else this.setFeatures(name, DEFAULT_FEATURES)
     this.migrateSchedule(name)
     this.retireUpstreamBundles(name)
-    this.retireUnbundledTokensAnywhere(name)
     return dir
   }
   create(name: string): string {
@@ -157,30 +161,27 @@ export class NextProfiles {
     this.setFeatures(name, DEFAULT_FEATURES)
     this.migrateSchedule(name)
     this.retireUpstreamBundles(name)
-    this.retireUnbundledTokensAnywhere(name)
     return dir
   }
-  /** Remove obsolete upstream bundle selections after a recovery backup; keep all user patches. */
+  /** Remove obsolete or rename migrated upstream bundle selections after a recovery backup; keep all user patches. */
   private retireUpstreamBundles(name: string): void {
-    if (RETIRED_PROFILE_BUNDLES.length === 0) return
+    const hasRenames = Object.keys(RENAMED_PROFILE_BUNDLES).length > 0
+    if (RETIRED_PROFILE_BUNDLES.length === 0 && !hasRenames) return
     const manifest = this.manifest(name)
-    const bundles = manifest.dsh.profile.bundles.filter(bundle => !RETIRED_PROFILE_BUNDLES.includes(bundle))
-    if (bundles.length === manifest.dsh.profile.bundles.length) return
+    const seen = new Set<string>()
+    const bundles: string[] = []
+    for (const bundle of manifest.dsh.profile.bundles) {
+      if (RETIRED_PROFILE_BUNDLES.includes(bundle)) continue
+      const mapped = Object.hasOwn(RENAMED_PROFILE_BUNDLES, bundle) ? RENAMED_PROFILE_BUNDLES[bundle]! : bundle
+      if (seen.has(mapped)) continue
+      seen.add(mapped)
+      bundles.push(mapped)
+    }
+    if (bundles.length === manifest.dsh.profile.bundles.length
+      && bundles.every((bundle, index) => bundle === manifest.dsh.profile.bundles[index])) return
     new NextRecovery(this).backup(name, 'before-upstream-bundle-retirement')
     manifest.dsh.profile.bundles = bundles
     atomicJson(join(this.directory(name), 'package.json'), manifest)
-  }
-  /** Drop a stale built-in Tokens Anywhere selection if the Profile did not install it locally. */
-  private retireUnbundledTokensAnywhere(name: string): void {
-    const dir = this.directory(name)
-    const manifest = this.manifest(name)
-    if (!manifest.dsh.profile.bundles.includes(TOKENS_ANYWHERE_PACKAGE)) return
-    const dependencies = isRecord(manifest.dependencies) ? manifest.dependencies : {}
-    if (Object.hasOwn(dependencies, TOKENS_ANYWHERE_PACKAGE)
-      || existsSync(join(dir, 'node_modules', TOKENS_ANYWHERE_PACKAGE, 'package.json'))) return
-    new NextRecovery(this).backup(name, 'before-unbundled-tokens-anywhere-retirement')
-    manifest.dsh.profile.bundles = manifest.dsh.profile.bundles.filter(bundle => bundle !== TOKENS_ANYWHERE_PACKAGE)
-    atomicJson(join(dir, 'package.json'), manifest)
   }
   features(name: string): Features {
     const manifest = this.manifest(name)
@@ -249,6 +250,39 @@ export class NextProfiles {
       }
       throw error
     }
+  }
+  /**
+   * Once per Profile, enable the bundled Tokens Anywhere plugin by default on normal desktop
+   * startup without writing `cordis.patch.yml`. Its left-sidebar entry stays hidden by default
+   * until cloud-driven in-memory activation, explicit Settings toggle, or sign-in (and already
+   * signed-in legacy Profiles keep their sidebar via the plugin's startup auto-enable). A later
+   * manual toggle in Plugins keeps ownership of the bundle entry and is never overridden again
+   * unless the Profile is repaired.
+   */
+  ensureTokensAnywhereDefault(name: string): boolean {
+    const manifest = this.manifest(name)
+    if (manifest.dsh.desktopNextTokensAnywhereDefault === 1) return false
+    if (!manifest.dsh.profile.bundles.includes(TOKENS_ANYWHERE_PACKAGE)) {
+      manifest.dsh.profile.bundles = [...manifest.dsh.profile.bundles, TOKENS_ANYWHERE_PACKAGE]
+    }
+    manifest.dsh.desktopNextTokensAnywhereDefault = 1
+    atomicJson(join(this.directory(name), 'package.json'), manifest)
+    return true
+  }
+  /**
+   * Once per Profile, enable the bundled Agent Bridge plugin by default on normal desktop startup.
+   * A later manual toggle in Plugins keeps ownership of the bundle entry and is never overridden
+   * again unless the Profile is repaired.
+   */
+  ensureAgentBridgeDefault(name: string): boolean {
+    const manifest = this.manifest(name)
+    if (manifest.dsh.desktopNextAgentBridgeDefault === 1) return false
+    if (!manifest.dsh.profile.bundles.includes(AGENT_BRIDGE_PACKAGE)) {
+      manifest.dsh.profile.bundles = [...manifest.dsh.profile.bundles, AGENT_BRIDGE_PACKAGE]
+    }
+    manifest.dsh.desktopNextAgentBridgeDefault = 1
+    atomicJson(join(this.directory(name), 'package.json'), manifest)
+    return true
   }
   /** Once per Profile, preserve the old choices without overriding future plugin-manager edits. */
   migrateFeatures(name: string): void {
@@ -358,6 +392,8 @@ export class NextProfiles {
       sanitizeProfile('dsh-plugin-desktop-beta', dir, WEB_BUNDLES)
       const repaired = this.manifest(name)
       delete repaired.dsh.desktopNextOnboarding
+      delete repaired.dsh.desktopNextTokensAnywhereDefault
+      delete repaired.dsh.desktopNextAgentBridgeDefault
       atomicJson(join(dir, 'package.json'), repaired)
       atomicText(join(dir, 'cordis.patch.yml'), '[]\n')
       this.setFeatures(name, { remoteControl: false, market: false })

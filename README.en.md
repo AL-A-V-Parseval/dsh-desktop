@@ -25,14 +25,14 @@
 
 > **Linux release policy change (2026-10-27):** Starting with [`v2.0.20-next-linux.1`](https://github.com/AL-A-V-Parseval/dsh-desktop/releases/tag/v2.0.20-next-linux.1), the former Next framework is this fork's **Stable / latest** mainline. The legacy framework receives no further releases; its last release is `v2.0.18-linux.1`. The `next` version suffix, `DSH NEXT` display name and internal identifiers are retained for installation, data-directory and upstream-merge compatibility; **they no longer identify a prerelease channel in this fork**. Signed packages and tags remain unchanged. Source-directory names are independent of release stability; see [`linux-release-policy.json`](linux-release-policy.json). Root `dev`, `start`, `package:dir` and `dist:linux` commands now use the new framework.
 >
-> The current published Stable release is [`v2.0.24-next-linux.4`](https://github.com/AL-A-V-Parseval/dsh-desktop/releases/tag/v2.0.24-next-linux.4). Assets use `DSH-NEXT-<version>` and the portable executable is `dsh-desktop-next`. Data defaults to `~/.dsh`; an already selected directory takes precedence. Back up data before switching versions. See the [release notes](docs/release-2.0.24-next-linux.4.md) for changes and validation.
+> Get the latest Stable release from [GitHub Releases](https://github.com/AL-A-V-Parseval/dsh-desktop/releases/latest). Assets use `DSH-NEXT-<version>` and the portable executable is `dsh-desktop-next`. Data defaults to `~/.dsh`; an already selected directory takes precedence. Back up data before switching versions.
 
 DSH Desktop integrates the official Web UI, Host service, and plugin system of [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) into a native desktop application. Runtime versions are pinned; desktop compatibility changes use version-scoped patches and plugin composition without editing the upstream source submodule.
 
 This fork is **Linux-focused**: it maintains Linux releases and compatibility fixes while following upstream's cross-platform improvements, retaining this fork's Stable release and data-compatibility policy.
 
-- Merged upstream snapshot: `4394909563`; source version `2.0.24-next-linux.4`
-- Source runtimes: Linux Stable workspace `dsh-desktop-next/` and Beta both use `0.2.3-alpha.2`; legacy workspace retains `0.2.1-rc.3`. Pins live in [`upstream.json`](upstream.json); Linux release boundaries are defined by [`linux-release-policy.json`](linux-release-policy.json)
+- Merged upstream snapshot: `9211e91f79`; source version `2.0.27-next-linux.1`
+- Source runtimes: Linux Stable workspace `dsh-desktop-next/` uses `0.3.0-rc.1`, Beta uses `0.2.3-alpha.4`, and the legacy workspace retains `0.2.1-rc.3`. Pins live in [`upstream.json`](upstream.json); Linux release boundaries are defined by [`linux-release-policy.json`](linux-release-policy.json)
 - Target platform: **Linux x64**
 - Artifacts: an AppImage, a portable archive (tar.gz) and a Debian/Ubuntu package (.deb). `SHA256SUMS` ships alongside them, and the `.deb` also carries an internal `debsigs` signature
 
@@ -68,13 +68,13 @@ Packaged builds carry the upstream-pinned, checksum-verified Python, Node.js, pn
 
 ### Upstream sync and release scope
 
-Stable and Beta sources use DSH `0.2.3-alpha.2`, with chat import, native file actions, image dragging, LiveShare sign-in integration, configurable Host startup limits and renderer diagnostics. DeepSeek API configuration can be deleted and re-added without affecting account login. LiveShare, Ralph and session search can be enabled from Plugins. On-demand official Computer Use is macOS-only; Linux uses Computer Use (Next), disabled by default.
+Linux Stable follows upstream Next and includes code review, the session status panel, official MCP/CLI connectors, and Web remote pairing. The official native Computer Use features for Windows and macOS are not included in the Linux packages.
 
 Linux uses this fork's Stable update notices, manual downloads/installations, hicolor icons, GBM/ALSA deb dependencies and the `<app> dsh …` CLI. Source includes arm64 packaging entry points, but current Releases ship verified x64 assets only. The latest macOS window-drag correction is source-only; no new installers were published. See the [latest sync record](docs/upstream-sync-2026-11-09.md) and [workspace documentation](dsh-desktop-next/README.md).
 
 ## Download and run
 
-Download a Linux x64 **AppImage**, **portable archive (tar.gz)** or **Debian package** from the [latest Stable release](https://github.com/AL-A-V-Parseval/dsh-desktop/releases/latest). Replace `<version>` with the actual release version, for example `2.0.24-next-linux.4`.
+Download a Linux x64 **AppImage**, **portable archive (tar.gz)** or **Debian package** from the [latest Stable release](https://github.com/AL-A-V-Parseval/dsh-desktop/releases/latest). Replace `<version>` with the actual release version.
 
 ### AppImage (no installation)
 

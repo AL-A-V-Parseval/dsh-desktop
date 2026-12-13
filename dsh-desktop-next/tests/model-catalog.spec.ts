@@ -13,7 +13,7 @@ it('keeps the retired subscription sign-in mount out of Models settings', () => 
 it('ships the refreshed public catalog without replacing the protocol/OAuth runtime', () => {
   const root = dirname(fileURLToPath(import.meta.resolve('@earendil-works/pi-ai')))
   const version = JSON.parse(readFileSync(join(root, '..', 'package.json'), 'utf8')).version as string
-  expect(['1.1.0', '1.8.0']).toContain(version)
+  expect(['1.1.0', '1.8.0', '1.9.0']).toContain(version)
   const receipt = version === '1.1.0'
     ? JSON.parse(readFileSync(new URL('../../pi-model-catalog.json', import.meta.url), 'utf8'))
     : undefined

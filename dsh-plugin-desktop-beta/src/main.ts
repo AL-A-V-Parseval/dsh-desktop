@@ -9,7 +9,7 @@ import { freemem, totalmem } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { app, BrowserWindow, clipboard, crashReporter, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, Notification, powerMonitor, protocol, safeStorage, screen, session, shell, type IpcMainInvokeEvent, type MenuItemConstructorOptions, type OpenDialogOptions } from 'electron'
 import { forwardWebRequest, serveWebDocument, type LoadingTheme } from './web-document.ts'
-import { installDesktopFileDrag, installFileActions } from './upstream-family.ts'
+import { installDesktopFileDrag, installFileActions, resolveDesktopPlatformAccountOs } from './upstream-family.ts'
 import { claimDesktopSingleInstance } from './single-instance.ts'
 import { NEXT_PACKAGE, NextProfiles, parseFeatures, profileName } from './profiles.ts'
 import { APP_URL, IPC, SHELL_PARTITION, SHELL_URL } from './ipc.ts'
@@ -56,6 +56,7 @@ import { windowMaterial } from './window-material.ts'
 import { syncWindowFullscreenState, WindowHideController } from './window-fullscreen.ts'
 import { captureMainWindowState, FileMainWindowStateStore, fitMainWindowBounds, sameMainWindowState, type MainWindowState } from './main-window-state.ts'
 import { BACKGROUND_ARGUMENT, DE_ELEVATED_ARGUMENT, ONBOARDING_ARGUMENT, RECOVERY_ARGUMENT, SAFE_ARGUMENT, relaunchApp, relaunchArguments } from './relaunch.ts'
+import { prepareSafeElectronData, sweepStaleSafeModeDirectories } from './safe-mode.ts'
 import { DESKTOP_RUNTIME_FILE, readInstalledPackageVersion, verifyPackagedRuntimeIdentity } from './runtime-tree.ts'
 import { createNativePermissions, installMediaPermissions } from './electron-permissions.ts'
 import { DATA_DIRECTORY_VARIABLE, dataDirectoryChange, dataDirectoryLocationFile, dataDirectoryLocationRoot, normalizeDataDirectoryInput, readDataDirectory, rememberDataDirectory, sameDirectory, validateDataDirectory } from './data-directory.ts'
@@ -66,6 +67,8 @@ import { PlatformLoginWindow } from './platform-login-window.ts'
 import { DesktopPlatformView, platformBounds } from './platform-view.ts'
 import { PLATFORM_IPC } from './platform-ipc.ts'
 import { DSH_URL_SCHEME, isAnywhereLoginLink } from './anywhere-login.ts'
+import { CloudExperimentService, isExperienceProgramEnvDisabled } from './cloud-experiments.ts'
+import { CloudTelemetryClient } from './cloud-telemetry.ts'
 import { NextUpdates } from './updates.ts'
 import { updateDownloadDirectory } from './update-downloads.ts'
 import { isWindowsPortableCopy } from './update-portable.ts'
@@ -118,12 +121,29 @@ const displaylessArguments = displaylessRestartArguments(process.platform, proce
 if (displaylessArguments !== undefined) process.execve!(process.execPath, [process.execPath, ...displaylessArguments], process.env)
 const displayless = displaylessLaunch(process.platform, process.argv)
 if (displayless) app.disableHardwareAcceleration()
+const safeModeRequested = process.argv.includes(SAFE_ARGUMENT)
 const normalElectronData = join(home, 'electron-user-data')
-privateDirectory(normalElectronData)
+const safeStartupWarnings: string[] = []
+let normalElectronDataReady = false
+try {
+  privateDirectory(normalElectronData)
+  normalElectronDataReady = true
+} catch (error) {
+  if (!safeModeRequested) throw error
+  safeStartupWarnings.push(`Safe Mode normal state directory unavailable (${normalElectronData}): ${error instanceof Error ? error.message : String(error)}`)
+}
+let safeElectronData = join(normalElectronData, 'safe-mode')
+let lockUserData = normalElectronData
+if (!normalElectronDataReady && safeModeRequested) {
+  const prepared = prepareSafeElectronData(normalElectronData, { preferFallback: true, owner: home })
+  safeElectronData = prepared.directory
+  lockUserData = prepared.directory
+  if (prepared.warning !== undefined) safeStartupWarnings.push(prepared.warning)
+}
 app.setName('DSH Desktop Beta')
 // Keep one application owner across normal and safe launches, before switching
 // Chromium storage to the disposable environment.
-app.setPath('userData', normalElectronData)
+app.setPath('userData', lockUserData)
 // app.exit() before the message loop exits at once; never let the replaced launch own the instance regardless.
 // Without a display, another launch can only ask for the browser link again.
 const ownsInstance = !startupElevation.relaunched
@@ -134,18 +154,25 @@ const ownsInstance = !startupElevation.relaunched
       if (argv.some(isAnywhereLoginLink)) openAnywhereLink()
     }
   })
-const safeModeRequested = process.argv.includes(SAFE_ARGUMENT)
-const safeElectronData = join(normalElectronData, 'safe-mode')
 if (ownsInstance) {
   if (safeModeRequested) {
-    cleanupDisposableTree(safeElectronData)
-    privateDirectory(safeElectronData)
+    if (normalElectronDataReady) {
+      const prepared = prepareSafeElectronData(normalElectronData, { owner: home })
+      safeElectronData = prepared.directory
+      if (prepared.warning !== undefined) safeStartupWarnings.push(prepared.warning)
+    }
   } else {
     try { cleanupDisposableTree(safeElectronData) }
     catch (error) { console.error('Next Safe Mode state cleanup failed', error) }
   }
+  const swept = sweepStaleSafeModeDirectories({
+    owner: home,
+    recoveryDir: join(home, 'recovery'),
+    exclude: safeModeRequested ? [safeElectronData] : [],
+  })
+  safeStartupWarnings.push(...swept.warnings)
 }
-const electronData = ownsInstance && safeModeRequested ? safeElectronData : normalElectronData
+const electronData = ownsInstance && safeModeRequested ? safeElectronData : lockUserData
 const nativeLocale = new NativeLocaleStore(safeModeRequested ? electronData : home)
 const nativeThemeStore = new NativeThemeStore(safeModeRequested ? electronData : home)
 const mainWindowState = new FileMainWindowStateStore(safeModeRequested ? electronData : home)
@@ -229,7 +256,7 @@ if (ownsInstance) {
 }
 // Finder and Dock launches carry no login-shell exports. Reading them takes one login shell's startup
 // and no Electron API, so it overlaps Electron's own startup; the Host still waits for the result.
-const shellEnvironment = ownsInstance ? readShellEnvironment() : undefined
+const shellEnvironment = ownsInstance && !safeModeRequested ? readShellEnvironment() : undefined
 const language = (): 'zh' | 'en' => windowsLanguage.toLowerCase().startsWith('zh') ? 'zh' : 'en'
 const t = (zh: string, en: string): string => language() === 'zh' ? zh : en
 if (!ownsInstance && displayless) {
@@ -241,7 +268,7 @@ if (!ownsInstance && displayless) {
 }
 /** The official account plugin's embedded Platform page; the Host supplies its grant and the application renderer asks for pages. */
 const platformView = new DesktopPlatformView(join(root, 'lib', 'preload-platform-account.cjs'),
-  () => language() === 'zh' ? 'zh_CN' : 'en_US', process.platform === 'darwin' || process.platform === 'win32' ? process.platform : null, dshVersion)
+  () => language() === 'zh' ? 'zh_CN' : 'en_US', resolveDesktopPlatformAccountOs(process.platform), dshVersion)
 /** The bundled interpreter payload of this CPU: beside the archive when packaged, prepared by `prepare:runtime` in development. */
 const primaryRuntime = join(app.isPackaged ? join(process.resourcesPath, 'runtime') : join(root, '.desktop-build', 'runtime'), process.arch, 'primary-runtime')
 /**
@@ -250,10 +277,10 @@ const primaryRuntime = join(app.isPackaged ? join(process.resourcesPath, 'runtim
  */
 const rendererEvidence = new RollingRendererEvidence(() => mainWindow?.webContents)
 const nativeRoot = unpackedPath(root)
-const textures = createDesktopSharedTextures(nativeRoot, () =>
+const textures = safeModeRequested ? undefined : createDesktopSharedTextures(nativeRoot, () =>
   mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.getURL().startsWith(APP_URL) ? mainWindow : undefined)
 const runtime = new NextDesktopRuntime({
-  textures: { service: textures, receiver: join(nativeRoot, 'lib/native', `${process.platform}-${process.arch}`, 'frame-forwarding.node') },
+  ...(textures === undefined ? {} : { textures: { service: textures, receiver: join(nativeRoot, 'lib/native', `${process.platform}-${process.arch}`, 'frame-forwarding.node') } }),
   home, root, primaryRuntime, executable: process.execPath, addresses: () => [...desktopLanAddresses()], systemProxy: () => systemProxy,
   prepareEnvironment: () => prepareHostEnvironment(),
   memoryProbe: {
@@ -316,7 +343,7 @@ const runtime = new NextDesktopRuntime({
     // A system browser reaches the Host's loopback callback only while browser access is on;
     // otherwise the built-in window replays the callback with the native credentials.
     if (runtime.state().browserUrl !== null) {
-      void shell.openExternal(url).catch(error => runtime.diagnostics.append(String(error), 'warn'))
+      void shell.openExternal(url).catch(error => handleOpenExternalFailure(url, error, 'platform-login'))
     } else platformLogin.open(url)
   },
   anywhere: {
@@ -330,7 +357,7 @@ const runtime = new NextDesktopRuntime({
         process.stdout.write(`${t('在浏览器中打开以登录', 'Open in a browser to sign in')}: ${request.url}\n`)
         return
       }
-      void shell.openExternal(request.url).catch(error => runtime.diagnostics.append(String(error), 'warn'))
+      void shell.openExternal(request.url).catch(error => handleOpenExternalFailure(request.url, error, 'anywhere-login'))
     },
     // Shown in the file manager, not opened: the credentials document holds every provider's key.
     reveal: (file) => {
@@ -338,6 +365,18 @@ const runtime = new NextDesktopRuntime({
       const path = file === 'credentials' ? join(home, '.credentials.yaml') : join(runtime.profiles.directory(runtime.selected), 'cordis.patch.yml')
       void access(path).then(() => { shell.showItemInFolder(path) }, () => openPath(dirname(path)))
         .catch((error: unknown) => { runtime.diagnostics.append(String(error), 'warn') })
+    },
+    outcome: (outcome) => {
+      if (quitting) return
+      const growth = cloudExperiments.snapshot().experiments.tokens_anywhere_growth
+      cloudTelemetry.trackSignInOutcome(outcome, {
+        experimentKey: 'tokens_anywhere_growth',
+        batchId: growth?.batchId,
+        groupId: growth?.groupId,
+      })
+      if (outcome.status === 'succeeded') {
+        void cloudExperiments.refresh({ tokensAnywhereEnabled: true, tokensAnywhereSignedIn: true })
+      }
     },
   },
   onPermission: async (action, permission) => {
@@ -412,6 +451,40 @@ const permissions = createNativePermissions()
 const updateInstaller = new NextUpdateInstaller({ platform: process.platform, executable: process.execPath,
   language: () => windowsLanguage,
   log: error => runtime.diagnostics.append(String(error), 'warn') })
+const experienceProgramLocked = isExperienceProgramEnvDisabled()
+const effectiveExperienceProgram = (preferences: DesktopPreferences = runtime.preferences): boolean =>
+  !displayless && !onboarding && !runtime.safeMode && !runtime.recoveryMode && !experienceProgramLocked && preferences.experienceProgram !== false
+const cloudRequest = (url: string, init: RequestInit): Promise<Response> => net.fetch(url, { ...init, credentials: 'omit' })
+const cloudExperiments = new CloudExperimentService({
+  version,
+  channel: 'beta',
+  platform: process.platform,
+  arch: process.arch,
+  packaged: app.isPackaged,
+  userData: electronData,
+  initialEnabled: false,
+  locked: experienceProgramLocked,
+  locale: () => windowsLanguage,
+  request: cloudRequest,
+  onChange: snapshot => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.cloudChanged, snapshot)
+  },
+  log: error => runtime.diagnostics.append(String(error), 'warn'),
+})
+const cloudTelemetry = new CloudTelemetryClient({
+  version,
+  channel: 'beta',
+  packaged: app.isPackaged,
+  userData: electronData,
+  initialEnabled: false,
+  locked: experienceProgramLocked,
+  request: cloudRequest,
+})
+function syncExperienceProgram(preferences: DesktopPreferences): void {
+  const enabled = effectiveExperienceProgram(preferences)
+  cloudExperiments.setEnabled(enabled)
+  cloudTelemetry.setEnabled(enabled)
+}
 const updates = new NextUpdates({ version, platform: process.platform, packaged: app.isPackaged, userData: electronData,
   portable: isWindowsPortableCopy(process.platform, app.isPackaged, process.execPath),
   downloads: updateDownloadDirectory(process.platform),
@@ -546,11 +619,72 @@ function state(withLogs = false): DesktopState {
       usingDefaultDirectory, error: String(error), diagnosticsFile, notice: recoveryNotice }
   }
   return { ...runtime.state(), logs: withLogs ? runtime.diagnostics.snapshot() : '', recovery, dataDirectory: { source: dataSource, environmentHome: environmentHome === undefined ? null : resolve(environmentHome) },
-    onboarding, ...(onboarding ? { onboardingComputerUse } : {}), platform: process.platform, version,
+    onboarding, ...(onboarding ? { onboardingComputerUse } : {}), ...(experienceProgramLocked ? { experienceProgramLocked: true } : {}), platform: process.platform, version,
     ...(['darwin', 'win32', 'linux'].includes(process.platform) ? { updates: updates.snapshot() } : {}),
     trayAvailable: native.available, notificationsAvailable: Notification.isSupported() }
 }
-function run(value: DesktopCommand): void { void command(value, 'native').catch(error => runtime.report(error)) }
+let showingActionError = false
+
+/** Show a non-fatal warning dialog for an action that failed without an in-page error handler. */
+function showActionErrorDialog(options: {
+  owner?: BrowserWindow | undefined
+  message: string
+  detail: string
+  copyUrl?: string | undefined
+}): void {
+  if (quitting || displayless || showingActionError) return
+  showingActionError = true
+  const owner = options.owner && !options.owner.isDestroyed() ? options.owner : raiseDialogOwner()
+  const buttons = options.copyUrl === undefined
+    ? [t('关闭', 'Close')]
+    : [t('复制链接', 'Copy link'), t('关闭', 'Close')]
+  const box = {
+    type: 'warning' as const,
+    title: 'DSH Desktop Beta',
+    message: options.message,
+    detail: options.detail,
+    buttons,
+    defaultId: 0,
+    cancelId: buttons.length - 1,
+    noLink: true,
+  }
+  void (owner === undefined ? dialog.showMessageBox(box) : dialog.showMessageBox(owner, box))
+    .then(result => {
+      if (options.copyUrl !== undefined && result.response === 0) clipboard.writeText(options.copyUrl)
+    })
+    .catch(dialogError => runtime.diagnostics.append(String(dialogError), 'warn'))
+    .finally(() => { showingActionError = false })
+}
+
+function handleOpenExternalFailure(url: string, error: unknown, action = 'open-external', owner?: BrowserWindow): void {
+  const message = runtime.reportActionFailure(action, error)
+  let protocol = ''
+  try { protocol = new URL(url).protocol } catch { /* Ignore malformed URLs. */ }
+  const displayUrl = url.length > 512 ? `${url.slice(0, 512)}…` : url
+  const heading = protocol === 'mailto:'
+    ? t('无法打开邮件链接', 'Could not open mail link')
+    : t('无法在默认浏览器中打开链接', 'Could not open link in default browser')
+  const hint = protocol === 'mailto:'
+    ? t('系统未配置默认邮件应用，或外部应用启动失败。可复制链接后手动打开。', 'No default mail application is configured, or the external application failed to launch. You can copy the link and open it manually.')
+    : t('系统未配置默认浏览器，或浏览器启动失败。可复制链接后在浏览器中手动打开。', 'No default browser is configured, or the browser failed to launch. You can copy the link and open it manually in a browser.')
+  showActionErrorDialog({
+    owner,
+    message: heading,
+    detail: `${hint}\n\n${displayUrl}\n\n${message}`,
+    copyUrl: url,
+  })
+}
+
+function run(value: DesktopCommand): void {
+  void command(value, 'native').catch(error => {
+    if (runtime.recoveryMode || runtime.failure !== '' || runtime.backend.state.phase === 'error') return
+    const message = maskSecrets(error instanceof Error ? error.message : String(error))
+    showActionErrorDialog({
+      message: t('操作未完成', 'Action failed'),
+      detail: message,
+    })
+  })
+}
 
 function assertSender(event: Pick<IpcMainInvokeEvent, 'sender' | 'senderFrame'>, owner: BrowserWindow | undefined, origin: string): void {
   if (!owner || owner.isDestroyed() || event.sender !== owner.webContents
@@ -729,11 +863,16 @@ function createWindow(preload: string, primary = false): BrowserWindow {
     })
     const schedule = (): void => scheduleMainWindowState(window)
     window.on('move', schedule).on('resize', schedule).on('maximize', schedule).on('unmaximize', schedule)
+    window.on('focus', () => { cloudExperiments.onWindowFocus() })
     // Only the application document marks its platform, which the official fullscreen rules are scoped to.
     syncWindowFullscreenState(window, process.platform)
   }
   const openExternal = (url: string): void => {
-    try { if (['https:', 'http:', 'mailto:'].includes(new URL(url).protocol)) void shell.openExternal(url).catch(error => runtime.report(error)) } catch { /* Ignore malformed external links. */ }
+    try {
+      if (['https:', 'http:', 'mailto:'].includes(new URL(url).protocol)) {
+        void shell.openExternal(url).catch(error => handleOpenExternalFailure(url, error, 'open-external', window))
+      }
+    } catch { /* Ignore malformed external links. */ }
   }
   // Pages open their windows in the system browser, the LiveShare owner's Relay sign-in among them.
   window.webContents.setWindowOpenHandler((details) => {
@@ -742,6 +881,12 @@ function createWindow(preload: string, primary = false): BrowserWindow {
   })
   window.webContents.on('will-navigate', (event, url) => {
     if (!url.startsWith(primary ? APP_URL : SHELL_URL)) { event.preventDefault(); openExternal(url) }
+  })
+  window.webContents.on('will-frame-navigate', (event) => {
+    if (!event.isMainFrame && event.url !== 'about:srcdoc' && event.url !== 'about:blank'
+      && !event.url.startsWith('blob:') && !event.url.startsWith(primary ? APP_URL : SHELL_URL)) {
+      event.preventDefault()
+    }
   })
   window.webContents.on('will-redirect', (event, url) => { if (!url.startsWith(primary ? APP_URL : SHELL_URL)) event.preventDefault() })
   // The official Desktop pops the same editing menu: native roles without shortcut
@@ -823,7 +968,7 @@ function openMain(): void {
   if (mainWindow && !mainWindow.isDestroyed()) { show(mainWindow); return }
   mainWindow = createWindow('preload-app.cjs', true)
   const owner = mainWindow
-  const resetTextures = () => { void textures.reset().catch(error => runtime.report(error)) }
+  const resetTextures = () => { void textures?.reset().catch(error => runtime.diagnostics.append(`Shared texture reset failed: ${String(error)}`, 'warn')) }
   owner.webContents.on('did-navigate', resetTextures)
   owner.webContents.on('render-process-gone', resetTextures)
   owner.once('closed', resetTextures)
@@ -989,7 +1134,8 @@ function confirmLanAccess(): Promise<boolean> {
 }
 /** Linux packages and portable Windows copies are not installed in the app: open the release page, which carries every package format. */
 function openUpdateDownload(version: string | undefined): void {
-  void shell.openExternal(releaseNotesUrl(version)).catch(error => runtime.diagnostics.append(String(error), 'warn'))
+  const url = releaseNotesUrl(version)
+  void shell.openExternal(url).catch(error => handleOpenExternalFailure(url, error, 'update-download'))
 }
 async function promptAvailableUpdate(): Promise<void> {
   if (quitting || runtime.busy) return
@@ -1037,10 +1183,27 @@ async function loggedCommand(input: Record<string, unknown>, type: string, sourc
   // Each action replaces the previous action's failure notice; the failure recovery shows stays.
   runtime.actionFailure = ''
   const end = runtime.diagnostics.operation('electron.commands', type, { caller: source }, true)
-  try { const result = await performCommand(input, type, source); end(); return result } catch (error) { end(error); throw error }
+  const wasRecovery = runtime.recoveryMode
+  const wasFailure = runtime.failure
+  let hostDisrupted = false
+  try {
+    const result = await performCommand(input, type, source, () => { hostDisrupted = true })
+    end()
+    return result
+  } catch (error) {
+    end(error)
+    if ((!wasRecovery && runtime.recoveryMode) || (runtime.failure !== '' && runtime.failure !== wasFailure) || runtime.backend.state.phase === 'error') {
+      // A Host/startup failure or rollback emergency stop already entered recovery with its own stage.
+    } else if (hostDisrupted && !runtime.recoveryMode && runtime.backend.state.phase !== 'ready') {
+      runtime.report(error, 'desktop-runtime')
+    } else {
+      runtime.reportActionFailure(type, error)
+    }
+    throw error
+  }
 }
 
-async function performCommand(input: Record<string, unknown>, type: string, source: CommandSource): Promise<boolean | string | null | void> {
+async function performCommand(input: Record<string, unknown>, type: string, source: CommandSource, markHostDisrupted: () => void): Promise<boolean | string | null | void> {
   const web = source === 'web'
   if (type === 'confirm-lan') return confirmLanAccess()
   if (type === 'pick-data-directory') {
@@ -1092,18 +1255,30 @@ async function performCommand(input: Record<string, unknown>, type: string, sour
     if (type === 'onboarding-complete' || type === 'onboarding-skip') {
       if (!onboarding || runtime.safeMode || runtime.recoveryMode || input.profile !== runtime.selected) throw new Error('Onboarding is unavailable for this Profile')
       if (type === 'onboarding-complete' && ((input.browserAccess !== undefined && typeof input.browserAccess !== 'boolean')
-        || (input.networkExposure !== undefined && input.networkExposure !== 'loopback' && input.networkExposure !== 'lan'))) throw new Error('Invalid setup choices')
+        || (input.networkExposure !== undefined && input.networkExposure !== 'loopback' && input.networkExposure !== 'lan')
+        || (input.experienceProgram !== undefined && typeof input.experienceProgram !== 'boolean'))) throw new Error('Invalid setup choices')
       // The Host has not loaded this Profile yet. Commit choices before starting it.
       runtime.profiles.finishOnboarding(runtime.selected, type === 'onboarding-complete'
         ? { features: input.features, computerUse: input.computerUse } : undefined)
-      if (type === 'onboarding-complete' && typeof input.browserAccess === 'boolean') {
+      if (type === 'onboarding-complete' && (typeof input.browserAccess === 'boolean' || typeof input.experienceProgram === 'boolean')) {
+        const nextBrowserAccess = typeof input.browserAccess === 'boolean' ? input.browserAccess : runtime.preferences.browserAccess
+        const nextExperienceProgram = typeof input.experienceProgram === 'boolean' ? input.experienceProgram : runtime.preferences.experienceProgram
         runtime.writePreferences({
           ...runtime.preferences,
-          browserAccess: input.browserAccess,
-          networkExposure: input.browserAccess ? (input.networkExposure ?? runtime.preferences.networkExposure) : 'loopback',
+          browserAccess: nextBrowserAccess,
+          networkExposure: nextBrowserAccess ? (input.networkExposure ?? runtime.preferences.networkExposure) : 'loopback',
+          experienceProgram: nextExperienceProgram,
         })
       }
       onboarding = false
+      syncExperienceProgram(runtime.preferences)
+      try { runtime.profiles.ensureAgentBridgeDefault(runtime.selected) }
+      catch (error) { runtime.diagnostics.append(String(error), 'warn') }
+      try { runtime.profiles.ensureTokensAnywhereDefault(runtime.selected) }
+      catch (error) { runtime.diagnostics.append(String(error), 'warn') }
+      if (effectiveExperienceProgram()) {
+        cloudExperiments.start()
+      }
       if (shellWindow) windowHide.hide(shellWindow)
       void runtime.start().catch(() => {})
       openMain()
@@ -1230,7 +1405,15 @@ async function performCommand(input: Record<string, unknown>, type: string, sour
       openDesktopTerminal({ platform: process.platform, appExecutable: process.execPath, dshBootstrapPath: join(root, 'lib', 'desktop-cli.js'),
         pnpmBinPath: bundledPnpmEntry(NEXT_PACKAGE), electronVersion: process.versions.electron, ...target,
         productVersion: version, stateDir: desktopTerminalStateDirectory(join(target.homeDir, 'electron-user-data'), target.profileName),
-        spawn, onLaunchError: error => runtime.report(error) })
+        spawn, onLaunchError: error => {
+          const message = runtime.reportActionFailure('terminal', error)
+          if (!runtime.recoveryMode) {
+            showActionErrorDialog({
+              message: t('无法打开 DSH 终端', 'Could not open DSH Terminal'),
+              detail: message,
+            })
+          }
+        } })
       return
     }
     if (type === 'open-home') { await openPath(home); return }
@@ -1243,15 +1426,25 @@ async function performCommand(input: Record<string, unknown>, type: string, sour
         if (input.path !== undefined && typeof input.path !== 'string') throw new Error('Invalid data directory path')
         return changeDataDirectory(false, input.path as string | undefined)
       }
-      await backupDataDirectory()
+      await backupDataDirectory(markHostDisrupted)
       return
     }
-    if (type === 'open-browser' || type === 'open-lan') { await shell.openExternal(runtime.browserLink(type === 'open-lan')); return }
+    if (type === 'open-browser' || type === 'open-lan') {
+      const url = runtime.browserLink(type === 'open-lan')
+      try { await shell.openExternal(url) } catch (error) {
+        handleOpenExternalFailure(url, error, type, source === 'app' ? mainWindow : undefined)
+      }
+      return
+    }
     if (type === 'copy-browser' || type === 'copy-lan') { clipboard.writeText(runtime.browserLink(type === 'copy-lan')); return }
     if (type === 'open-browser-url' || type === 'copy-browser-url') {
       const url = runtime.resolveBrowserLink(input.url)
       if (type === 'copy-browser-url') clipboard.writeText(url)
-      else await shell.openExternal(url)
+      else {
+        try { await shell.openExternal(url) } catch (error) {
+          handleOpenExternalFailure(url, error, type, source === 'app' ? mainWindow : undefined)
+        }
+      }
       return
     }
     if (type === 'export-ca' || type === 'diagnostics') {
@@ -1289,6 +1482,7 @@ async function performCommand(input: Record<string, unknown>, type: string, sour
           ? t('开启后，同一网络中的设备可通过 HTTPS 访问。登录链接可授予访问权限，请仅与可信设备共享。正在运行的任务会被中断。', 'Devices on your network can connect over HTTPS. Login links grant access; share only with trusted devices. Running tasks will be interrupted.')
           : undefined)) return
         rendererRecovery?.stop()
+        markHostDisrupted()
         await runtime.restart(() => runtime.writePreferences(preferences))
         if (mainWindow) await reloadMain()
       } else {
@@ -1298,6 +1492,7 @@ async function performCommand(input: Record<string, unknown>, type: string, sour
         await runtime.applyPreferences(preferences)
       }
       updateWindowMaterials(preferences)
+      syncExperienceProgram(preferences)
       return
     }
     if (!['switch', 'features', 'restart', 'recover', 'safe-mode', 'normal-mode', 'rollback', 'repair-global'].includes(String(type))) throw new Error('Invalid Next command')
@@ -1337,6 +1532,7 @@ async function performCommand(input: Record<string, unknown>, type: string, sour
       if (type === 'safe-mode' && runtime.safeMode) return
       rendererRecovery?.stop()
       await recoveryStopping
+      markHostDisrupted()
       await runtime.backend.stop()
       relaunch = relaunchArguments(process.argv.slice(1), false, type === 'safe-mode')
       quitWithoutConfirmation()
@@ -1349,6 +1545,7 @@ async function performCommand(input: Record<string, unknown>, type: string, sour
     if (type === 'recover') {
       // Repair resets what Desktop setup chose, so the relaunched app runs setup before its Host starts;
       // the official onboarding follows, as its saved progress was in the Profile patch.
+      markHostDisrupted()
       await runtime.backend.stop()
       const backup = await runtime.profiles.recover(next)
       runtime.diagnostics.append(`Repaired Profile ${next}; its previous configuration is in ${backup}`)
@@ -1363,6 +1560,7 @@ async function performCommand(input: Record<string, unknown>, type: string, sour
       if (features) runtime.profiles.setFeatures(next, features)
     }
     if (runtime.safeMode) {
+      markHostDisrupted()
       await runtime.backend.stop()
       await change()
       relaunch = relaunchArguments(process.argv.slice(1), false, type === 'restart')
@@ -1374,6 +1572,8 @@ async function performCommand(input: Record<string, unknown>, type: string, sour
         void (async () => {
           if (quitting || runtime.busy) return
           runtime.busy = true; native.refresh()
+          const wasRecovery = runtime.recoveryMode
+          const wasFailure = runtime.failure
           try {
             rendererRecovery?.stop()
             onboarding = false
@@ -1383,7 +1583,13 @@ async function performCommand(input: Record<string, unknown>, type: string, sour
             syncStartupTheme()
             if (mainWindow && !mainWindow.isDestroyed()) await reloadMain()
           } catch (error) {
-            runtime.report(error)
+            if ((!wasRecovery && runtime.recoveryMode) || (runtime.failure !== '' && runtime.failure !== wasFailure) || runtime.backend.state.phase === 'error') {
+              // Backend already reported the failure with its own stage.
+            } else if (!runtime.recoveryMode && runtime.backend.state.phase !== 'ready') {
+              runtime.report(error, 'desktop-runtime')
+            } else {
+              runtime.reportActionFailure('restart', error)
+            }
           } finally {
             runtime.busy = false; native.refresh()
           }
@@ -1391,6 +1597,7 @@ async function performCommand(input: Record<string, unknown>, type: string, sour
       })
       return
     }
+    markHostDisrupted()
     await runtime.restart(change)
     if (type === 'rollback' || type === 'repair-global' || type === 'restart') {
       liveThemeSource = undefined
@@ -1398,11 +1605,6 @@ async function performCommand(input: Record<string, unknown>, type: string, sour
     }
     await reloadMain()
     if (!runtime.safeMode && mainWindow) shellWindow?.close()
-  } catch (error) {
-    // A refused directory, a full disk, or a rejected browser service command is shown where the user acted; it is not a Host failure.
-    if (web || ['recovery-action', 'change-data-directory', 'pick-data-directory', 'backup-data-directory'].includes(type) || onboarding && (type === 'onboarding-complete' || type === 'onboarding-skip')) runtime.diagnostics.append(String(error), 'error')
-    else runtime.report(error)
-    throw error
   } finally { runtime.busy = false; native.refresh() }
 }
 
@@ -1732,7 +1934,7 @@ async function changeDataDirectory(restoreDefault: boolean, manualPath?: string)
 }
 
 /** Copy the data directory while the Host is stopped; the Host starts again even when copying fails. */
-async function backupDataDirectory(): Promise<void> {
+async function backupDataDirectory(markHostDisrupted?: () => void): Promise<void> {
   const owner = raiseDialogOwner()
   const options: OpenDialogOptions = { title: t('选择备份保存位置', 'Choose where to save the backup'), properties: ['openDirectory', 'createDirectory'] }
   const choice = await (owner === undefined ? dialog.showOpenDialog(options) : dialog.showOpenDialog(owner, options))
@@ -1749,6 +1951,7 @@ async function backupDataDirectory(): Promise<void> {
   // The taskbar or Dock shows the copy is running while the Host, and with it the window content, is down.
   const progress = (value: number): void => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.setProgressBar(value) }
   progress(2)
+  markHostDisrupted?.()
   try {
     await runtime.restart(async () => {
       try { await copyDataDirectory(home, destination) } catch (error) { failure = error instanceof Error ? error : new Error(String(error)) }
@@ -1775,6 +1978,14 @@ async function backupDataDirectory(): Promise<void> {
  */
 function prepareHostEnvironment(): Promise<void> {
   return hostEnvironmentReady ??= (async () => {
+    if (runtime.safeMode) {
+      const fallbackLocale = ensureUtf8Locale(process.env, process.platform, app.getPreferredSystemLanguages())
+      systemProxy = {}
+      runtime.diagnostics.record({ source: 'desktop', event: 'shell-environment.resolved', fields: { source: 'safe-mode',
+        fallbackReason: 'safe-mode', shell: null, shellFailures: null, recovered: null, fallbackLocale: fallbackLocale ?? null,
+        shellMs: 0, systemProxyMs: 0, systemProxyConfiguration: 'none' } })
+      return
+    }
     const configuration = readSystemProxyConfiguration(process.platform)
     const [shell, proxy, proxyConfiguration] = await Promise.all([
       shellEnvironment ?? readShellEnvironment(),
@@ -1866,11 +2077,11 @@ async function main(): Promise<void> {
   // Sent without an answer, so a rejected sender or report is dropped here rather than thrown.
   ipcMain.on('dsh-desktop:shared-texture-imported', (event, id: unknown, result: unknown) => {
     try { assertSender(event, mainWindow, APP_URL) } catch { return }
-    if (typeof id === 'number') textures.rendererImported(id, result)
+    if (typeof id === 'number') textures?.rendererImported(id, result)
   })
   ipcMain.on('dsh-desktop:shared-texture-released', (event, id: unknown) => {
     try { assertSender(event, mainWindow, APP_URL) } catch { return }
-    if (typeof id === 'number') textures.rendererReleased(id)
+    if (typeof id === 'number') textures?.rendererReleased(id)
   })
   ipcMain.on(IPC.rendererDiagnostic, (event, documentId: unknown, value: unknown) => {
     try { assertSender(event, mainWindow, APP_URL) } catch { return }
@@ -1897,6 +2108,44 @@ async function main(): Promise<void> {
     failRenderer(mainWindow!, new Error(message.slice(0, 4096)))
   })
   ipcMain.handle(IPC.state, event => { assertDesktopSender(event); return state(event.sender !== mainWindow?.webContents) })
+  ipcMain.handle(IPC.cloudSnapshot, event => {
+    assertSender(event, mainWindow, APP_URL)
+    return cloudExperiments.snapshot()
+  })
+  ipcMain.handle(IPC.cloudRefresh, (event, context: unknown) => {
+    assertSender(event, mainWindow, APP_URL)
+    const parsed = typeof context === 'object' && context !== null && !Array.isArray(context)
+      ? context as Record<string, unknown>
+      : undefined
+    return cloudExperiments.refresh(parsed === undefined ? undefined : {
+      ...(typeof parsed.locale === 'string' ? { locale: parsed.locale.slice(0, 32) } : {}),
+      ...(typeof parsed.tokensAnywhereBundled === 'boolean' ? { tokensAnywhereBundled: parsed.tokensAnywhereBundled } : {}),
+      ...(typeof parsed.tokensAnywhereEnabled === 'boolean' ? { tokensAnywhereEnabled: parsed.tokensAnywhereEnabled } : {}),
+      ...(typeof parsed.tokensAnywhereSignedIn === 'boolean' ? { tokensAnywhereSignedIn: parsed.tokensAnywhereSignedIn } : {}),
+    })
+  })
+  ipcMain.handle(IPC.cloudDismiss, (event, experimentKey: unknown, batchId: unknown) => {
+    assertSender(event, mainWindow, APP_URL)
+    if (typeof experimentKey !== 'string' || typeof batchId !== 'string') return cloudExperiments.snapshot()
+    return cloudExperiments.dismiss(experimentKey.slice(0, 64), batchId.slice(0, 128))
+  })
+  ipcMain.on(IPC.cloudTrack, (event, raw: unknown) => {
+    try { assertSender(event, mainWindow, APP_URL) } catch { return }
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return
+    const item = raw as Record<string, unknown>
+    if (typeof item.eventName !== 'string') return
+    cloudTelemetry.track({
+      eventName: item.eventName,
+      ...(typeof item.attemptId === 'string' ? { attemptId: item.attemptId } : {}),
+      ...(typeof item.experimentKey === 'string' ? { experimentKey: item.experimentKey } : {}),
+      ...(typeof item.batchId === 'string' ? { batchId: item.batchId } : {}),
+      ...(typeof item.groupId === 'string' ? { groupId: item.groupId } : {}),
+      ...(typeof item.site === 'string' ? { site: item.site } : {}),
+      ...(typeof item.initialSite === 'string' ? { initialSite: item.initialSite } : {}),
+      ...(typeof item.props === 'object' && item.props !== null && !Array.isArray(item.props)
+        ? { props: item.props as Record<string, string | number | boolean> } : {}),
+    })
+  })
   ipcMain.handle('dsh-desktop:setup-onboarding', async (event, request: unknown) => {
     assertSender(event, mainWindow, APP_URL)
     if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error('Invalid setup request')
@@ -2062,6 +2311,16 @@ async function main(): Promise<void> {
     native.createTray()
     updates.start()
     refreshApplicationMenu(native.items(), windowsLanguage)
+    syncExperienceProgram(runtime.preferences)
+    if (!onboarding && !runtime.safeMode && !runtime.recoveryMode) {
+      try { runtime.profiles.ensureAgentBridgeDefault(runtime.selected) }
+      catch (error) { runtime.diagnostics.append(String(error), 'warn') }
+      try { runtime.profiles.ensureTokensAnywhereDefault(runtime.selected) }
+      catch (error) { runtime.diagnostics.append(String(error), 'warn') }
+    }
+    if (effectiveExperienceProgram()) {
+      cloudExperiments.start()
+    }
   }
   if (process.platform === 'win32') {
     ipcMain.handle(IPC.windowsMenu, (event, name: unknown, x: unknown, y: unknown) => {
@@ -2247,12 +2506,15 @@ function shutDown(): void {
   }
   native.close()
   platformLogin.close()
+  cloudExperiments.dispose()
   const updatesDone = runtime.diagnostics.operation('electron', 'updates.dispose')
   const recoveryDone = runtime.diagnostics.operation('electron', 'recovery.dispose')
   // Clears the Platform page's sign-in before exit or an installer handoff; a failed cleanup is recorded,
   // not a failed shutdown, and the next page open clears that storage again.
   const platformDone = runtime.diagnostics.operation('electron', 'platform.dispose')
-  void Promise.all([updates.dispose(installingUpdate).then(() => updatesDone(), error => { updatesDone(error); throw error }), (async () => { try { await recoveryRunner?.dispose(); recoveryDone() } catch (error) { recoveryDone(error); throw error }; await runtime.close() })(),
+  void Promise.all([updates.dispose(installingUpdate).then(() => updatesDone(), error => { updatesDone(error); throw error }),
+    cloudTelemetry.flushAndDispose().catch(() => {}),
+    (async () => { try { await recoveryRunner?.dispose(); recoveryDone() } catch (error) { recoveryDone(error); throw error }; await runtime.close() })(),
     platformView.dispose().then(() => platformDone(), error => platformDone(error)),
     // A temporary drag export that cannot be removed is recorded, not a failed shutdown.
     disposeFileDrag?.().catch(error => runtime.diagnostics.append(`File drag cleanup: ${String(error)}`, 'warn'))]).then(async () => {
@@ -2287,7 +2549,7 @@ if (ownsInstance) {
     exit: () => { runtime.memory.stop(); runtime.diagnostics.end(false); app.exit(1) },
   })
   app.on('child-process-gone', (_event, details) => {
-    if (details.type === 'GPU') void textures.reset({ gpuProcessGone: true }).catch(error => runtime.report(error))
+    if (details.type === 'GPU') void textures?.reset({ gpuProcessGone: true }).catch(error => runtime.diagnostics.append(`Shared texture GPU reset failed: ${String(error)}`, 'warn'))
     runtime.diagnostics.record({ source: 'electron', event: 'child-process-gone', level: 'error',
       fields: { type: details.type, reason: details.reason, exitCode: details.exitCode, service: details.serviceName ?? null } })
     // A utility process may end normally, and quitting ends every child; only a crash, kill or failed
@@ -2309,6 +2571,7 @@ if (ownsInstance) {
     ...(dshVersion === undefined ? {} : { dsh: dshVersion }),
     ...(elevation === undefined ? {} : { elevated: elevation.elevated, elevationType: elevation.type }),
     ...(process.argv.includes(DE_ELEVATED_ARGUMENT) ? { deElevated: true } : {}) })
+  for (const warning of safeStartupWarnings) runtime.diagnostics.append(warning, 'warn')
   if (kept !== undefined || error !== undefined) {
     runtime.diagnostics.record({ source: 'electron', event: elevation === undefined ? 'elevation.unknown' : 'elevation.kept', level: 'warn',
       ...(error === undefined ? {} : { message: error }), fields: { reason: kept ?? null, win32Code: win32Code ?? null } })

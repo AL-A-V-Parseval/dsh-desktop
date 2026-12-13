@@ -24,7 +24,8 @@ test('Office discovery treats a missing ASAR native package as absent, but rejec
     const entry = join(modules, '@deepseek-ai/libreoffice-kit')
     const officeKit = join(modules, '@deepseek-ai/dsh-office-kit')
     const wasm = join(modules, '@deepseek-ai/libreoffice-kit-wasm')
-    const engineVersion = JSON.parse(readFileSync(join(kit, 'package.json'), 'utf8')).version
+    const { optionalDependencies } = JSON.parse(readFileSync(join(kit, 'package.json'), 'utf8'))
+    const engineVersion = optionalDependencies[`@deepseek-ai/libreoffice-kit-linux-${process.arch}-glibc`]
     mkdirSync(join(entry, 'lib'), { recursive: true })
     mkdirSync(wasm, { recursive: true })
     writeFileSync(join(entry, 'package.json'), readFileSync(join(kit, 'package.json')))

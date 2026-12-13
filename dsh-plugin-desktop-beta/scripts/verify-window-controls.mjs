@@ -43,7 +43,7 @@ const diagnostics = []
 try {
   const ready = await host.start()
   // The trusted authority above made the Host resolve `browse` (both surface Factories are always
-  // registered in 0.2.3-alpha.4+, and the Host advertises the chosen backend through
+  // registered from dsh 0.2.3+, and the Host advertises the chosen backend through
   // `__DSH_DIRECTORY_PICKER_BACKEND__`); the Desktop document below must still adopt the injected
   // path through Next's own occupant.
   const roster = JSON.stringify(ready.injections)
@@ -1073,7 +1073,7 @@ try {
   assert.equal(controlCommands.at(-1).type, 'open-logs')
   const startupLimit = settings.locator('[data-next-startup-limit]')
   const startupLimitValue = () => page.evaluate(() => document.querySelector('[data-next-startup-limit] .dshDesktopSettingsSelect')?.textContent)
-  assert.equal(await startupLimitValue(), '60 秒（默认）')
+  assert.equal(await startupLimitValue(), '120 秒（默认）')
   await startupLimit.getByText('插件服务（Host）启动时限', { exact: true }).waitFor()
   assert.equal(await startupLimit.getByText(/官方/).count(), 0)
   await startupLimit.getByRole('button', { name: /^(插件服务（Host）启动时限|Plugin service \(Host\) startup limit)$/ }).click()

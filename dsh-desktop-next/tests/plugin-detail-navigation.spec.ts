@@ -23,6 +23,7 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
   IconWarningOutlineRegular: 'svg', Tag: 'span',
 }))
 import { BETA_PLUGIN_BUNDLES, registerPluginControls } from '../src/client/plugin-controls.tsx'
+import { OFFICIAL_ENVIRONMENT_BUNDLE } from '../src/upstream-family-labels.ts'
 import { ComputerUseSettings } from '../src/client/computer-use.tsx'
 
 afterEach(() => { hooks.effects = []; hooks.states = []; hooks.cursor = 0; vi.unstubAllGlobals() })
@@ -344,7 +345,7 @@ it('draws up to 4 Desktop group members directly with official cards and shows M
 
 it('surfaces an upstream-hidden bundle (Environment) only when a Desktop group claims it', () => {
   const app = fixture()
-  const environment = { ...app.remote, name: '@deepseek-ai/dsh-client-ui-environment', enabled: false, rows: [] }
+  const environment = { ...app.remote, name: OFFICIAL_ENVIRONMENT_BUNDLE, enabled: false, rows: [] }
   app.state.packages.push(environment)
   const packageCards = (tree: unknown): Node[] => nodes(tree).filter(node => typeof node.type === 'function' && node.type.name === 'PackageCard')
   // Outside any Desktop group, upstream HIDDEN_BUNDLES keeps it off both the main list and More.
@@ -766,4 +767,38 @@ it('hides the uninstall button on installation-shipped bundles even when install
   const readOnlyUninstall = nodes(readOnlyTop.props.actions).find(node => node.props['aria-label'] === 'uninstallLabel')
   expect(readOnlyUninstall).toBeDefined()
   expect(readOnlyUninstall!.props.disabled).toBe(true)
+})
+
+it('opens the bundled Tokens Anywhere overview entry through the official detail with an active enable switch and no uninstall action', () => {
+  const app = fixture()
+  const tokens = {
+    name: '@agents-anywhere/dsh-tokens-anywhere',
+    enabled: false,
+    installed: false,
+    optional: true,
+    official: true,
+    removable: false,
+    availability: 'installation',
+    version: '1.0.0',
+    meta: { title: { zh: 'Tokens Anywhere', en: 'Tokens Anywhere' }, description: { zh: 'desc', en: 'desc' } },
+    rows: [],
+  }
+  app.state.packages.push(tokens as any)
+  app.ledger.hiddenBundles.add(tokens.name)
+
+  const list = app.page()
+  expect(groups(list)).toEqual(['extensions'])
+  expect(cardCount(list)).toBe(1)
+
+  app.overview().onOpenBundle(tokens.name)
+  const detail = component(app.page(), 'PackageDetail')!
+  expect(detail.props.pkg.name).toBe(tokens.name)
+  const body = render(detail)
+  expect(nodes(body).some(node => node.props.children === 'statusNotInstalled')).toBe(false)
+  const top = component(body, 'DetailTop')!
+  expect(nodes(top.props.actions).find(node => node.props['aria-label'] === 'uninstallLabel')).toBeUndefined()
+  const toggle = switchOf(component(top.props.actions, 'EnableSwitch')!)
+  expect(toggle.props.disabled).toBe(false)
+  toggle.props.onChange(true)
+  expect(app.setEnabled).toHaveBeenCalledWith(tokens.name, true)
 })

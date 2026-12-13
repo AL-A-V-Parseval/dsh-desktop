@@ -6,7 +6,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { composeEntries, createRuntimeResolution, getDshRuntimeVersion, loadOverlayPatches, loadProfileDirectory, resolveBundleDir, type ProfilePnpmInvocation } from '@deepseek-ai/dsh-app-boot'
 import { OFFICIAL_ON_DEMAND_CATALOG, ON_DEMAND_BUNDLES } from '@deepseek-ai/dsh-official-bundles'
 import { OPTIONAL_BUNDLES } from '../src/upstream-family.ts'
-import { AA_PACKAGE, COMMUNITY_MARKET_PACKAGE, DSH_MARKET_PACKAGE, loadNextProfile, NEXT_PACKAGE, NextProfiles, OFFICIAL_MARKET_PACKAGE, profileName, readNextProfilePatches, TOKENS_ANYWHERE_PACKAGE, WEB_BUNDLES } from '../src/profiles.ts'
+import { AA_PACKAGE, AGENT_BRIDGE_PACKAGE, COMMUNITY_MARKET_PACKAGE, DSH_MARKET_PACKAGE, loadNextProfile, NEXT_PACKAGE, NextProfiles, OFFICIAL_MARKET_PACKAGE, profileName, readNextProfilePatches, TOKENS_ANYWHERE_PACKAGE, WEB_BUNDLES } from '../src/profiles.ts'
 import { DEFAULT_OFFICIAL_MARKET_INDEX_URL } from '../src/profile-plugin-market.ts'
 import * as privateFiles from '../src/private-files.ts'
 import * as linkProjections from '../../dsh-plugin-desktop/src/link-projections.ts'
@@ -912,35 +912,144 @@ it('leaves no Profile link into an archived installation and points the AA bridg
   expect(JSON.parse(readFileSync(join(dir, 'desktop-next.cordis.patch.json'), 'utf8'))).toEqual([{ id: 'agents-anywhere-bridge-next', config: { dshHome: manager.home } }])
 })
 
-it('does not bundle Tokens Anywhere, retires stale built-in selections, and keeps user-installed copies across feature changes', () => {
+it('bundles Tokens Anywhere as an opt-in built-in plugin, preserves selections across feature changes, and migrates Profile-installed copies to Desktop’s copy', () => {
   const pkg = JSON.parse(readFileSync(NEXT_PACKAGE, 'utf8')) as {
     dependencies?: Record<string, string>
     dsh?: { optionalBundles?: string[] }
   }
-  expect(pkg.dependencies?.[TOKENS_ANYWHERE_PACKAGE]).toBeUndefined()
-  expect(pkg.dsh?.optionalBundles ?? []).not.toContain(TOKENS_ANYWHERE_PACKAGE)
+  expect(pkg.dependencies?.[TOKENS_ANYWHERE_PACKAGE]).toMatch(/^file:\.\.\/vendor\/dsh-tokens-anywhere\//)
+  expect(pkg.dsh?.optionalBundles ?? []).toContain(TOKENS_ANYWHERE_PACKAGE)
 
   const manager = profiles()
-  const staleDir = manager.ensure('desktop')
-  const staleManifestPath = join(staleDir, 'package.json')
-  const staleManifest = JSON.parse(readFileSync(staleManifestPath, 'utf8'))
-  staleManifest.dsh.profile.bundles.push(TOKENS_ANYWHERE_PACKAGE)
-  writeFileSync(staleManifestPath, JSON.stringify(staleManifest))
-  const loadedStale = loadNextProfile(staleDir, manager.home)
-  expect(loadedStale.skippedBundles).toEqual([])
-  expect(JSON.parse(readFileSync(staleManifestPath, 'utf8')).dsh.profile.bundles).not.toContain(TOKENS_ANYWHERE_PACKAGE)
-  expect(readdirSync(join(manager.home, 'recovery'))).toHaveLength(1)
+  const builtInDir = manager.ensure('desktop')
+  const builtInManifestPath = join(builtInDir, 'package.json')
+  const builtInManifest = JSON.parse(readFileSync(builtInManifestPath, 'utf8'))
+  builtInManifest.dsh.profile.bundles.push(TOKENS_ANYWHERE_PACKAGE)
+  writeFileSync(builtInManifestPath, JSON.stringify(builtInManifest))
+  const loadedBuiltIn = loadNextProfile(builtInDir, manager.home)
+  expect(loadedBuiltIn.skippedBundles).toEqual([])
+  expect(loadedBuiltIn.layers.map(layer => layer.packageName)).toContain(TOKENS_ANYWHERE_PACKAGE)
+  expect(JSON.parse(readFileSync(builtInManifestPath, 'utf8')).dsh.profile.bundles).toContain(TOKENS_ANYWHERE_PACKAGE)
+  manager.setFeatures('desktop', { remoteControl: true, market: false })
+  expect(JSON.parse(readFileSync(builtInManifestPath, 'utf8')).dsh.profile.bundles).toContain(TOKENS_ANYWHERE_PACKAGE)
+  manager.finishOnboarding('desktop', { features: { remoteControl: false, market: false, dshMarket: true }, computerUse: false })
+  expect(JSON.parse(readFileSync(builtInManifestPath, 'utf8')).dsh.profile.bundles).toContain(TOKENS_ANYWHERE_PACKAGE)
 
   const installedDir = manager.create('installed')
-  const installedManifestPath = join(installedDir, 'package.json')
-  const installedManifest = JSON.parse(readFileSync(installedManifestPath, 'utf8'))
-  installedManifest.dependencies = { [TOKENS_ANYWHERE_PACKAGE]: '1.0.0' }
-  installedManifest.dsh.profile.bundles.push(TOKENS_ANYWHERE_PACKAGE)
-  writeFileSync(installedManifestPath, JSON.stringify(installedManifest))
-  manager.ensure('installed')
-  expect(JSON.parse(readFileSync(installedManifestPath, 'utf8')).dsh.profile.bundles).toContain(TOKENS_ANYWHERE_PACKAGE)
-  manager.setFeatures('installed', { remoteControl: true, market: false })
-  expect(JSON.parse(readFileSync(installedManifestPath, 'utf8')).dsh.profile.bundles).toContain(TOKENS_ANYWHERE_PACKAGE)
-  manager.finishOnboarding('installed', { features: { remoteControl: false, market: false, dshMarket: true }, computerUse: false })
-  expect(JSON.parse(readFileSync(installedManifestPath, 'utf8')).dsh.profile.bundles).toContain(TOKENS_ANYWHERE_PACKAGE)
+  saveOnDemand(installedDir, { [TOKENS_ANYWHERE_PACKAGE]: '1.0.0' })
+  const pnpm = fakePnpm(manager.home)
+  const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+  try {
+    const migrated = loadNextProfile(installedDir, manager.home, NEXT_PACKAGE, pnpm.invocation)
+    expect(pnpm.calls()).toEqual([{ args: ['--config.offline=true', 'remove', TOKENS_ANYWHERE_PACKAGE], cwd: realpathSync(installedDir) }])
+    const migratedManifest = JSON.parse(readFileSync(join(installedDir, 'package.json'), 'utf8'))
+    expect(migratedManifest.dependencies).toEqual({})
+    expect(migratedManifest.dsh.profile.bundles).toContain(TOKENS_ANYWHERE_PACKAGE)
+    expect(migrated.layers.map(layer => layer.packageName)).toContain(TOKENS_ANYWHERE_PACKAGE)
+  } finally { stderr.mockRestore() }
+})
+
+it('enables Tokens Anywhere once by default without setting sidebar: true while respecting manual disable and profile repair', async () => {
+  const manager = profiles()
+  const dir = manager.ensure('desktop')
+  const manifestPath = join(dir, 'package.json')
+  const patchPath = join(dir, 'cordis.patch.yml')
+  const initialPatch = readFileSync(patchPath, 'utf8')
+  expect(JSON.parse(readFileSync(manifestPath, 'utf8')).dsh.profile.bundles).not.toContain(TOKENS_ANYWHERE_PACKAGE)
+  expect(JSON.parse(readFileSync(manifestPath, 'utf8')).dsh.profile.bundles).not.toContain('@agents-anywhere/dsh-agent-bridge')
+
+  expect(manager.ensureTokensAnywhereDefault('desktop')).toBe(true)
+  const enabledManifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+  expect(enabledManifest.dsh.profile.bundles).toContain(TOKENS_ANYWHERE_PACKAGE)
+  expect(enabledManifest.dsh.profile.bundles).not.toContain('@agents-anywhere/dsh-agent-bridge')
+  expect(enabledManifest.dsh.desktopNextTokensAnywhereDefault).toBe(1)
+  // Brand-new / newly-enabled profiles must NOT write sidebar: true so sidebar starts off (Settings-only).
+  expect(readFileSync(patchPath, 'utf8')).toBe(initialPatch)
+
+  // Calling again is a no-op, and a later manual disable in Plugins stays respected.
+  expect(manager.ensureTokensAnywhereDefault('desktop')).toBe(false)
+  enabledManifest.dsh.profile.bundles = enabledManifest.dsh.profile.bundles.filter((name: string) => name !== TOKENS_ANYWHERE_PACKAGE)
+  writeFileSync(manifestPath, JSON.stringify(enabledManifest))
+  expect(manager.ensureTokensAnywhereDefault('desktop')).toBe(false)
+  expect(JSON.parse(readFileSync(manifestPath, 'utf8')).dsh.profile.bundles).not.toContain(TOKENS_ANYWHERE_PACKAGE)
+
+  // Repairing the Profile clears the one-time marker so a fresh start re-enables the bundle without writing sidebar: true.
+  await manager.recover('desktop')
+  expect(JSON.parse(readFileSync(manifestPath, 'utf8')).dsh.desktopNextTokensAnywhereDefault).toBeUndefined()
+  expect(manager.ensureTokensAnywhereDefault('desktop')).toBe(true)
+  expect(JSON.parse(readFileSync(manifestPath, 'utf8')).dsh.profile.bundles).toContain(TOKENS_ANYWHERE_PACKAGE)
+  expect(readFileSync(patchPath, 'utf8')).toBe('[]\n')
+})
+
+it('does not write sidebar: true into cordis.patch.yml for legacy unsigned-in Profiles while preserving explicit sidebar settings and manual disables', () => {
+  const manager = profiles()
+
+  // Case 1: Legacy Profile that already had step-1 marker without explicit sidebar stays clean (sidebar remains auto/unset for unsigned-in users; signed-in users are preserved by the plugin on startup).
+  const legacyDir = manager.create('legacy')
+  const legacyManifestPath = join(legacyDir, 'package.json')
+  const legacyPatchPath = join(legacyDir, 'cordis.patch.yml')
+  const legacyInitialPatch = readFileSync(legacyPatchPath, 'utf8')
+  const legacyManifest = JSON.parse(readFileSync(legacyManifestPath, 'utf8'))
+  legacyManifest.dsh.profile.bundles.push(TOKENS_ANYWHERE_PACKAGE)
+  legacyManifest.dsh.desktopNextTokensAnywhereDefault = 1
+  writeFileSync(legacyManifestPath, JSON.stringify(legacyManifest))
+
+  expect(manager.ensureTokensAnywhereDefault('legacy')).toBe(false)
+  expect(readFileSync(legacyPatchPath, 'utf8')).toBe(legacyInitialPatch)
+
+  // Case 2: Profile with explicit sidebar: true or sidebar: false in cordis.patch.yml stays completely untouched.
+  for (const [profileId, patchBody] of [
+    ['explicit-shown', '# keep shown\n- id: tokens-anywhere\n  config:\n    sidebar: true\n'],
+    ['explicit-hidden', '# keep hidden\n- id: tokens-anywhere\n  config:\n    sidebar: false\n'],
+  ] as const) {
+    const dir = manager.create(profileId)
+    const manifestPath = join(dir, 'package.json')
+    const patchPath = join(dir, 'cordis.patch.yml')
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    manifest.dsh.profile.bundles.push(TOKENS_ANYWHERE_PACKAGE)
+    writeFileSync(manifestPath, JSON.stringify(manifest))
+    writeFileSync(patchPath, patchBody)
+
+    expect(manager.ensureTokensAnywhereDefault(profileId)).toBe(true)
+    expect(readFileSync(patchPath, 'utf8')).toBe(patchBody)
+    expect(JSON.parse(readFileSync(manifestPath, 'utf8')).dsh.desktopNextTokensAnywhereDefault).toBe(1)
+  }
+
+  // Case 3: Legacy step-1 Profile where the user manually disabled the bundle keeps it disabled.
+  const optedOutDir = manager.create('opted-out')
+  const optedOutManifestPath = join(optedOutDir, 'package.json')
+  const optedOutPatchPath = join(optedOutDir, 'cordis.patch.yml')
+  const optedOutInitialPatch = readFileSync(optedOutPatchPath, 'utf8')
+  const optedOutManifest = JSON.parse(readFileSync(optedOutManifestPath, 'utf8'))
+  optedOutManifest.dsh.desktopNextTokensAnywhereDefault = 1
+  writeFileSync(optedOutManifestPath, JSON.stringify(optedOutManifest))
+
+  expect(manager.ensureTokensAnywhereDefault('opted-out')).toBe(false)
+  expect(JSON.parse(readFileSync(optedOutManifestPath, 'utf8')).dsh.profile.bundles).not.toContain(TOKENS_ANYWHERE_PACKAGE)
+  expect(readFileSync(optedOutPatchPath, 'utf8')).toBe(optedOutInitialPatch)
+})
+
+it('enables Agent Bridge once by default on desktop startup while respecting manual disable and profile repair', async () => {
+  const manager = profiles()
+  const dir = manager.ensure('desktop')
+  const manifestPath = join(dir, 'package.json')
+  expect(JSON.parse(readFileSync(manifestPath, 'utf8')).dsh.profile.bundles).not.toContain(AGENT_BRIDGE_PACKAGE)
+
+  expect(manager.ensureAgentBridgeDefault('desktop')).toBe(true)
+  const enabledManifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+  expect(enabledManifest.dsh.profile.bundles).toContain(AGENT_BRIDGE_PACKAGE)
+  expect(enabledManifest.dsh.desktopNextAgentBridgeDefault).toBe(1)
+
+  // Calling again is a no-op, and a later manual disable in Plugins stays respected.
+  expect(manager.ensureAgentBridgeDefault('desktop')).toBe(false)
+  enabledManifest.dsh.profile.bundles = enabledManifest.dsh.profile.bundles.filter((name: string) => name !== AGENT_BRIDGE_PACKAGE)
+  writeFileSync(manifestPath, JSON.stringify(enabledManifest))
+  expect(manager.ensureAgentBridgeDefault('desktop')).toBe(false)
+  expect(JSON.parse(readFileSync(manifestPath, 'utf8')).dsh.profile.bundles).not.toContain(AGENT_BRIDGE_PACKAGE)
+
+  // Repairing the Profile clears the one-time marker so a fresh start can re-apply it.
+  await manager.recover('desktop')
+  expect(JSON.parse(readFileSync(manifestPath, 'utf8')).dsh.desktopNextAgentBridgeDefault).toBeUndefined()
+  expect(manager.ensureAgentBridgeDefault('desktop')).toBe(true)
+  expect(JSON.parse(readFileSync(manifestPath, 'utf8')).dsh.profile.bundles).toContain(AGENT_BRIDGE_PACKAGE)
 })

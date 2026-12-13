@@ -10,7 +10,8 @@ const root = resolve(import.meta.dirname, '..')
 const require = createRequire(join(root, 'dsh-desktop-next/package.json'))
 const MagicString = require('magic-string')
 const remapping = require('@jridgewell/remapping')
-const version = JSON.parse(readFileSync(join(root, 'upstream.json'), 'utf8')).channels.next.runtimePackageVersion
+const [upstreamPatch, channel = 'next'] = process.argv.slice(2)
+const version = JSON.parse(readFileSync(join(root, 'upstream.json'), 'utf8')).channels[channel].runtimePackageVersion
 const name = 'dsh-client-ui-settings-models'
 const temp = mkdtempSync(join(tmpdir(), 'dsh-models-patch-'))
 
@@ -29,6 +30,7 @@ try {
   const cwd = join(temp, 'package')
   const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
   git('init', '-q'); git('add', '.')
+  if (upstreamPatch) git('apply', '--whitespace=nowarn', resolve(upstreamPatch))
   const file = 'lib/client.js'
   const source = readFileSync(join(cwd, file), 'utf8')
   const code = new MagicString(source)
@@ -40,8 +42,8 @@ try {
   once('const managedRef=deriveKeyRef(row.entry.provider);',
     "const managedRef=row.entry.provider==='deepseek-official'&&row.entry.settingsPath.length===0&&row.removable?row.apiKeyEnv:deriveKeyRef(row.entry.provider);")
   once('function providerCopy(', `${deepSeekApiRow.toString()}\nfunction providerCopy(`)
-  once('displayName:t(`deepSeekAccount`)}}:row)',
-    'displayName:t(`deepSeekAccount`)}}:deepSeekApiRow(row,snapshot.namespaces.get(row.entry.settingsNs),snapshot.rows))')
+  once('rows:snapshot.rows.map(row=>row.entry.provider===`deepseek-account`',
+    'rows:snapshot.rows.map(row=>deepSeekApiRow(row,snapshot.namespaces.get(row.entry.settingsNs),snapshot.rows)).map(row=>row.entry.provider===`deepseek-account`')
   const map = remapping([JSON.parse(code.generateMap({ file, source: file, hires: true }).toString()),
     JSON.parse(readFileSync(join(cwd, `${file}.map`), 'utf8'))], () => null)
   writeFileSync(join(cwd, `${file}.map`), JSON.stringify(map))
