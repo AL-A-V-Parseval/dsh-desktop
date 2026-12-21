@@ -31,8 +31,8 @@ DSH Desktop 将 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harne
 
 本 fork **聚焦 Linux**：维护 Linux 发行与兼容修复，同时跟随上游的跨平台改进，保留本 fork 的 Stable 发布和数据兼容策略。
 
-- 上游合并快照：`9211e91f79`；源码版本为 `2.0.27-next-linux.1`
-- 源码运行时：Linux Stable 工作区 `dsh-desktop-next/` 使用 `0.3.0-rc.1`，Beta 使用 `0.2.3-alpha.4`，旧工作区保留 `0.2.1-rc.3`。各源码 pin 见 [`upstream.json`](upstream.json)，Linux 发布边界见 [`linux-release-policy.json`](linux-release-policy.json)
+- 上游合并快照：`919309613d`；源码版本为 `2.0.29-next-linux.1`
+- 源码运行时：Linux Stable 工作区 `dsh-desktop-next/` 使用 `0.3.0-rc.3`，Beta 使用 `0.2.3-alpha.4`，旧工作区保留 `0.2.1-rc.3`。各源码 pin 见 [`upstream.json`](upstream.json)，Linux 发布边界见 [`linux-release-policy.json`](linux-release-policy.json)
 - 目标平台：**Linux x64**
 - 产物：AppImage、便携包（tar.gz）与 Debian/Ubuntu 安装包（.deb），随 `SHA256SUMS` 提供校验和，`.deb` 另含 `debsigs` 内部签名
 
