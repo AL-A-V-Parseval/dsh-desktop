@@ -95,8 +95,8 @@ try {
   const subscriptionReply = await subscriptionRoute.json()
   assert.equal(subscriptionReply.rpcId, 'subscriptions-smoke')
   assert.equal(subscriptionReply.result.ok, false)
-  assert.ok(existsSync(join(home, '.agents-anywhere', 'dsh-bridge-next')),
-    'AA must resolve its default shared state inside the smoke user home')
+  assert.ok(existsSync(join(home, '.agents-anywhere', 'dsh-agent-bridge')),
+    'Agent Bridge must resolve its default shared state inside the smoke user home')
   // The real account service drives the embedded Platform page's grant; signed out, it has none to give.
   for (const started = Date.now(); platformSessions.length === 0 && Date.now() - started < 10_000;) await new Promise(resolve => setTimeout(resolve, 50))
   assert.ok(platformSessions.length > 0, 'The Host must publish its account Platform grant to the shell')
@@ -223,13 +223,11 @@ try {
   assert.equal(disabledOrganize.application, 'applied', JSON.stringify(disabledOrganize))
   assert.equal((await rpc('listPlugins')).some(row => row.moduleName === '@agents-anywhere/dsh-organize' && row.enabled), false)
   const agentBridgeBundle = availableBundles.find(row => row.name === '@agents-anywhere/dsh-agent-bridge')
-  assert.ok(agentBridgeBundle && agentBridgeBundle.official && agentBridgeBundle.optional && !agentBridgeBundle.installed && !agentBridgeBundle.enabled && !agentBridgeBundle.removable && agentBridgeBundle.availability === 'installation',
+  assert.ok(agentBridgeBundle && agentBridgeBundle.official && agentBridgeBundle.optional && !agentBridgeBundle.installed && agentBridgeBundle.enabled && !agentBridgeBundle.removable && agentBridgeBundle.availability === 'installation',
     JSON.stringify(agentBridgeBundle))
   assert.equal(agentBridgeBundle.error, undefined, JSON.stringify(agentBridgeBundle))
-  assert.equal(agentBridgeBundle.meta?.title?.zh, 'Agent 接入', JSON.stringify(agentBridgeBundle))
+  assert.equal(agentBridgeBundle.meta?.title?.zh, '远程桌面与连接', JSON.stringify(agentBridgeBundle))
   assert.ok(agentBridgeBundle.rows.length > 0, JSON.stringify(agentBridgeBundle))
-  const enabledAgentBridge = await rpc('setBundleEnabled', { name: '@agents-anywhere/dsh-agent-bridge', enabled: true })
-  assert.equal(enabledAgentBridge.application, 'applied', JSON.stringify(enabledAgentBridge))
   const agentBridgePluginRow = (await rpc('listPlugins')).find(row => row.moduleName === '@agents-anywhere/dsh-agent-bridge')
   assert.equal(agentBridgePluginRow?.enabled, true, JSON.stringify(agentBridgePluginRow))
   assert.equal(agentBridgePluginRow?.fiberPhase, 'active', JSON.stringify(agentBridgePluginRow))
@@ -239,6 +237,11 @@ try {
   const disabledAgentBridge = await rpc('setBundleEnabled', { name: '@agents-anywhere/dsh-agent-bridge', enabled: false })
   assert.equal(disabledAgentBridge.application, 'applied', JSON.stringify(disabledAgentBridge))
   assert.equal((await rpc('listPlugins')).some(row => row.moduleName === '@agents-anywhere/dsh-agent-bridge' && row.enabled), false)
+  const reenabledAgentBridge = await rpc('setBundleEnabled', { name: '@agents-anywhere/dsh-agent-bridge', enabled: true })
+  assert.equal(reenabledAgentBridge.application, 'applied', JSON.stringify(reenabledAgentBridge))
+  const reenabledAgentBridgeRow = (await rpc('listPlugins')).find(row => row.moduleName === '@agents-anywhere/dsh-agent-bridge')
+  assert.equal(reenabledAgentBridgeRow?.enabled, true, JSON.stringify(reenabledAgentBridgeRow))
+  assert.equal(reenabledAgentBridgeRow?.fiberPhase, 'active', JSON.stringify(reenabledAgentBridgeRow))
   const connectorsTab = availableBundles.find(row => row.name === '@deepseek-ai/dsh-client-ui-connectors')
   assert.ok(connectorsTab?.optional && !connectorsTab.error, 'The official Connectors tab must be available')
   for (const name of CONNECTOR_BUNDLES) {
@@ -349,7 +352,7 @@ try {
     assert.equal((await rpc('listBundles')).some(row => row.name === '@deepseek-ai/dsh-deepseek-chat-import'), false)
     assert.ok((await rpc('limits', {}, 'deepseekChatImport')).maxUploadBytes > 0)
   }
-  const packages = ['dsh-community-market', 'dshmarket', '@agents-anywhere/dsh-bridge-next']
+  const packages = ['dsh-community-market', 'dshmarket', '@agents-anywhere/dsh-agent-bridge']
   for (const name of packages) {
     const bundle = (await rpc('listBundles')).find(row => row.name === name)
     assert.ok(bundle, JSON.stringify(bundle))
@@ -482,7 +485,7 @@ try {
   const html = await page.text()
   assert.ok(html.includes('dsh-community-market'), 'Market client must appear in the boot manifest')
   assert.ok(html.includes('"id":"dsh-plugin-desktop-beta"'), 'Next window controls must be a client boot entry')
-  assert.ok(html.includes('@agents-anywhere/dsh-bridge-next'), 'AA client must appear in the boot manifest')
+  assert.ok(html.includes('@agents-anywhere/dsh-agent-bridge'), 'Remote v3 client must appear in the boot manifest')
   assert.ok(html.includes('"id":"@deepseek-ai/dsh-client-ui-account-notifications"'), 'Account notification cards must be a client boot entry')
   assert.ok(html.includes(ACCOUNT_NOTIFICATIONS_INTERVAL_MARKER), 'Account notifications must receive their polling interval')
   assert.equal(html.includes('"id":"dshmarket"'), false, 'The other market client must be unloaded')
@@ -540,7 +543,7 @@ try {
   assert.equal(recoveredPage.status, 200)
   const recoveredHtml = await recoveredPage.text()
   assert.equal(recoveredHtml.includes('dsh-community-market'), false)
-  assert.equal(recoveredHtml.includes('@agents-anywhere/dsh-bridge-next'), false)
+  assert.equal(recoveredHtml.includes('@agents-anywhere/dsh-agent-bridge'), false)
   assert.equal(recoveredHtml.includes('@agents-anywhere/dsh-tokens-anywhere'), false)
   assert.ok(recoveredHtml.includes('"id":"dsh-plugin-desktop-beta"'), 'Recovery must retain basic window controls')
   await stop()
