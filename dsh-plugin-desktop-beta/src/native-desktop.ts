@@ -99,6 +99,7 @@ export class NativeDesktop {
   get available(): boolean { return !!this.tray && !this.tray.isDestroyed() }
   createTray(): void {
     this.syncAppIcon()
+    if (this.available) { this.refresh(); return }
     try {
       this.tray = new Tray(this.trayImage(this.appIcon ?? 'default'))
       this.tray.on('click', this.options.show)

@@ -38,6 +38,8 @@ export function startupCompositionDiagnostic(error: StartupError): string[] {
 // Plugin operation history for failure reports, built on the `plugin-manager/operation` event of dsh
 // 0.2.2: the Host announces its run and sends records, and the shell journals them and appends recent
 // ones to saved reports. The modules live below src/upstream-family/.
+import type {} from '@deepseek-ai/dsh-workflow'
+export { observeRequestFailures } from './upstream-family/request-diagnostics.ts'
 export { hostOperationDiagnostics, recordPluginCommands } from './upstream-family/operation-diagnostics.ts'
 export { createOperationHistory } from './upstream-family/desktop-operation-history.ts'
 export { isOperationEvidence } from './upstream-family/operation-record.ts'

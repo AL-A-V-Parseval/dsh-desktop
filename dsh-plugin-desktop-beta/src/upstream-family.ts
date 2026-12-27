@@ -13,7 +13,7 @@ import type { IndexInjection, WebEntryUrl, WebFallback as WebServerFallback, Web
 import { CONNECTOR_BUNDLES, ON_DEMAND_BUNDLES } from '@deepseek-ai/dsh-official-bundles'
 
 // Both installers pin packages to the running release. Profile cleanup covers packages installed by either.
-export const PROFILE_VERSIONED_BUNDLES = [...ON_DEMAND_BUNDLES, ...CONNECTOR_BUNDLES]
+export const PROFILE_VERSIONED_BUNDLES: readonly string[] = [...ON_DEMAND_BUNDLES, ...CONNECTOR_BUNDLES]
 export { OPTIONAL_BUNDLES, PROFILE_TEMPLATES } from '@deepseek-ai/dsh-official-bundles'
 
 /**
@@ -38,6 +38,7 @@ export function startupCompositionDiagnostic(error: StartupError): string[] {
 // Plugin operation history for failure reports, built on the `plugin-manager/operation` event of dsh
 // 0.2.2: the Host announces its run and sends records, and the shell journals them and appends recent
 // ones to saved reports. The modules live below src/upstream-family/.
+export { observeRequestFailures } from './upstream-family/request-diagnostics.ts'
 export { hostOperationDiagnostics, recordPluginCommands } from './upstream-family/operation-diagnostics.ts'
 export { createOperationHistory } from './upstream-family/desktop-operation-history.ts'
 export { isOperationEvidence } from './upstream-family/operation-record.ts'
@@ -142,17 +143,34 @@ export function wrapFallback(fallback: WebFallback, wrap: ResponderWrappers): We
 }
 
 /** Profile selections retired by this upstream family; session data is never rewritten. */
-export const RETIRED_PROFILE_BUNDLES: readonly string[] = ['@deepseek-ai/dsh-experimental-agent-team-profile', '@deepseek-ai/dsh-experimental-agent-team-web-profile', '@deepseek-ai/dsh-experimental-tool-worktree']
+export const RETIRED_PROFILE_BUNDLES: readonly string[] = ['@deepseek-ai/dsh-experimental-agent-team-profile', '@deepseek-ai/dsh-experimental-agent-team-web-profile', '@deepseek-ai/dsh-experimental-tool-worktree', '@deepseek-ai/dsh-deepseek-chat-import', '@deepseek-ai/dsh-client-ui-rewind', '@deepseek-ai/dsh-experimental-ralph-bundle']
+
+// Upstream 0.4.0-alpha.1 removed `@deepseek-ai/dsh-workflow` (#10511). Keep local event declarations so
+// developer-diagnostics stays typed and compatible if a profile still mounts a legacy workflow provider.
+interface LegacyWorkflowInfo { readonly id: string }
+interface LegacyWorkflowAgent { readonly seq: number; readonly childId: string; readonly outcome?: string }
+interface LegacyWorkflowResult { readonly stopReason: string; readonly errorCode?: string; readonly agentsStarted: number }
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    'workflow/start'(info: LegacyWorkflowInfo): void
+    'workflow/phase'(info: LegacyWorkflowInfo): void
+    'workflow/agent-start'(info: LegacyWorkflowInfo, agent: LegacyWorkflowAgent): void
+    'workflow/agent-end'(info: LegacyWorkflowInfo, agent: LegacyWorkflowAgent): void
+    'workflow/end'(info: LegacyWorkflowInfo, result: LegacyWorkflowResult): void
+  }
+}
 
 /** Profile bundle selections renamed by this upstream family, migrated in place after a recovery backup. */
-export const RENAMED_PROFILE_BUNDLES: Readonly<Record<string, string>> = {}
+export const RENAMED_PROFILE_BUNDLES: Readonly<Record<string, string>> = {
+  '@deepseek-ai/dsh-client-ui-environment': '@deepseek-ai/dsh-client-ui-exec-host',
+}
 
 /** Operating systems this upstream release's DeepSeek Platform account identity accepts as Desktop clients. */
-export type DesktopPlatformAccountOs = 'darwin' | 'win32'
+export type DesktopPlatformAccountOs = 'darwin' | 'win32' | 'linux'
 
 /** Map the host OS to the Platform client platform accepted by this upstream release, or null for Web fallback. */
 export function resolveDesktopPlatformAccountOs(platform: NodeJS.Platform): DesktopPlatformAccountOs | null {
-  return platform === 'darwin' || platform === 'win32' ? platform : null
+  return platform === 'darwin' || platform === 'win32' || platform === 'linux' ? platform : null
 }
 
 /** Office skills now reside in their package and must be readable by external tools. */
