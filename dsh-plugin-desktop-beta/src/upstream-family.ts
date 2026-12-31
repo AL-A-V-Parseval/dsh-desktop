@@ -6,6 +6,7 @@ import { installUnpackedPackageResolution } from './host/unpacked-package.ts'
  * of the source stays mirrored.
  */
 import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-agent'
 import type { ProfileContext, StartupError } from '@deepseek-ai/dsh-app-boot'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type { IndexInjection, WebEntryUrl, WebFallback as WebServerFallback, WebResource, WebResourceRoute, WebRoute } from '@deepseek-ai/dsh-host-webserver'
@@ -38,7 +39,6 @@ export function startupCompositionDiagnostic(error: StartupError): string[] {
 // Plugin operation history for failure reports, built on the `plugin-manager/operation` event of dsh
 // 0.2.2: the Host announces its run and sends records, and the shell journals them and appends recent
 // ones to saved reports. The modules live below src/upstream-family/.
-export { observeRequestFailures } from './upstream-family/request-diagnostics.ts'
 export { hostOperationDiagnostics, recordPluginCommands } from './upstream-family/operation-diagnostics.ts'
 export { createOperationHistory } from './upstream-family/desktop-operation-history.ts'
 export { isOperationEvidence } from './upstream-family/operation-record.ts'
@@ -175,5 +175,33 @@ export function resolveDesktopPlatformAccountOs(platform: NodeJS.Platform): Desk
 
 /** Office skills now reside in their package and must be readable by external tools. */
 export function installOfficeSkillResolution(runtimeDir: string) { return installUnpackedPackageResolution(runtimeDir, '@deepseek-ai/dsh-skill-office', 'Office skills') }
+
+/** Normalized failed-request metadata shared across dsh 0.3.x (`agent/request-error`) and 0.4.x (`agent/request-finish`). */
+export interface AgentRequestFailureInfo {
+  readonly sessionId: string
+  readonly turn: number
+  readonly step: number
+  readonly provider: string
+  readonly failure: {
+    readonly code: string
+    readonly status?: number
+    readonly providerRetryAfterMs?: number
+    readonly requestId?: string | number
+  }
+}
+
+/**
+ * Observe failed LLM request attempts and their retry waterfall decision.
+ * dsh 0.4.0 unified `agent/request-error` into `agent/request-finish` (`reason.kind === 'error'`).
+ */
+export function onAgentRequestFailure(
+  ctx: Context,
+  handler: <T extends { readonly kind?: string } | undefined>(info: AgentRequestFailureInfo, next: () => Promise<T>) => Promise<T>,
+): void {
+  ctx.on('agent/request-finish', async ({ agent, turn, step, config, reason }, next) => {
+    if (reason.kind !== 'error') return next()
+    return handler({ sessionId: String(agent.id), turn, step, provider: config.provider, failure: reason.failure }, next)
+  })
+}
 
 export { OFFICIAL_CUA_PROVIDER_PACKAGE, installOfficialCuaResolution } from './upstream-family/official-cua.ts'

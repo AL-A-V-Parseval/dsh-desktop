@@ -6,6 +6,7 @@ import { installUnpackedPackageResolution } from './host/unpacked-package.ts'
  * of the source stays mirrored.
  */
 import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-agent'
 import type { ProfileContext, StartupError } from '@deepseek-ai/dsh-app-boot'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type { IndexInjection, WebEntryUrl, WebFallback as WebServerFallback, WebResource, WebResourceRoute, WebRoute } from '@deepseek-ai/dsh-host-webserver'
@@ -13,7 +14,7 @@ import type { IndexInjection, WebEntryUrl, WebFallback as WebServerFallback, Web
 import { CONNECTOR_BUNDLES, ON_DEMAND_BUNDLES } from '@deepseek-ai/dsh-official-bundles'
 
 // Both installers pin packages to the running release. Profile cleanup covers packages installed by either.
-export const PROFILE_VERSIONED_BUNDLES = [...ON_DEMAND_BUNDLES, ...CONNECTOR_BUNDLES]
+export const PROFILE_VERSIONED_BUNDLES: readonly string[] = [...ON_DEMAND_BUNDLES, ...CONNECTOR_BUNDLES]
 export { OPTIONAL_BUNDLES, PROFILE_TEMPLATES } from '@deepseek-ai/dsh-official-bundles'
 
 /**
@@ -38,8 +39,6 @@ export function startupCompositionDiagnostic(error: StartupError): string[] {
 // Plugin operation history for failure reports, built on the `plugin-manager/operation` event of dsh
 // 0.2.2: the Host announces its run and sends records, and the shell journals them and appends recent
 // ones to saved reports. The modules live below src/upstream-family/.
-import type {} from '@deepseek-ai/dsh-workflow'
-export { observeRequestFailures } from './upstream-family/request-diagnostics.ts'
 export { hostOperationDiagnostics, recordPluginCommands } from './upstream-family/operation-diagnostics.ts'
 export { createOperationHistory } from './upstream-family/desktop-operation-history.ts'
 export { isOperationEvidence } from './upstream-family/operation-record.ts'
@@ -144,7 +143,22 @@ export function wrapFallback(fallback: WebFallback, wrap: ResponderWrappers): We
 }
 
 /** Profile selections retired by this upstream family; session data is never rewritten. */
-export const RETIRED_PROFILE_BUNDLES: readonly string[] = ['@deepseek-ai/dsh-experimental-agent-team-profile', '@deepseek-ai/dsh-experimental-agent-team-web-profile', '@deepseek-ai/dsh-experimental-tool-worktree', '@deepseek-ai/dsh-deepseek-chat-import', '@deepseek-ai/dsh-client-ui-rewind']
+export const RETIRED_PROFILE_BUNDLES: readonly string[] = ['@deepseek-ai/dsh-experimental-agent-team-profile', '@deepseek-ai/dsh-experimental-agent-team-web-profile', '@deepseek-ai/dsh-experimental-tool-worktree', '@deepseek-ai/dsh-deepseek-chat-import', '@deepseek-ai/dsh-client-ui-rewind', '@deepseek-ai/dsh-experimental-ralph-bundle']
+
+// Upstream 0.4.0 removed `@deepseek-ai/dsh-workflow` (#10511). Keep local event declarations so
+// developer-diagnostics stays typed and compatible if a profile still mounts a legacy workflow provider.
+interface LegacyWorkflowInfo { readonly id: string }
+interface LegacyWorkflowAgent { readonly seq: number; readonly childId: string; readonly outcome?: string }
+interface LegacyWorkflowResult { readonly stopReason: string; readonly errorCode?: string; readonly agentsStarted: number }
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    'workflow/start'(info: LegacyWorkflowInfo): void
+    'workflow/phase'(info: LegacyWorkflowInfo): void
+    'workflow/agent-start'(info: LegacyWorkflowInfo, agent: LegacyWorkflowAgent): void
+    'workflow/agent-end'(info: LegacyWorkflowInfo, agent: LegacyWorkflowAgent): void
+    'workflow/end'(info: LegacyWorkflowInfo, result: LegacyWorkflowResult): void
+  }
+}
 
 /** Profile bundle selections renamed by this upstream family, migrated in place after a recovery backup. */
 export const RENAMED_PROFILE_BUNDLES: Readonly<Record<string, string>> = {
@@ -161,5 +175,33 @@ export function resolveDesktopPlatformAccountOs(platform: NodeJS.Platform): Desk
 
 /** Office skills now reside in their package and must be readable by external tools. */
 export function installOfficeSkillResolution(runtimeDir: string) { return installUnpackedPackageResolution(runtimeDir, '@deepseek-ai/dsh-skill-office', 'Office skills') }
+
+/** Normalized failed-request metadata shared across dsh 0.3.x (`agent/request-error`) and 0.4.x (`agent/request-finish`). */
+export interface AgentRequestFailureInfo {
+  readonly sessionId: string
+  readonly turn: number
+  readonly step: number
+  readonly provider: string
+  readonly failure: {
+    readonly code: string
+    readonly status?: number
+    readonly providerRetryAfterMs?: number
+    readonly requestId?: string | number
+  }
+}
+
+/**
+ * Observe failed LLM request attempts and their retry waterfall decision.
+ * dsh 0.4.0 unified `agent/request-error` into `agent/request-finish` (`reason.kind === 'error'`).
+ */
+export function onAgentRequestFailure(
+  ctx: Context,
+  handler: <T extends { readonly kind?: string } | undefined>(info: AgentRequestFailureInfo, next: () => Promise<T>) => Promise<T>,
+): void {
+  ctx.on('agent/request-finish', async ({ agent, turn, step, config, reason }, next) => {
+    if (reason.kind !== 'error') return next()
+    return handler({ sessionId: String(agent.id), turn, step, provider: config.provider, failure: reason.failure }, next)
+  })
+}
 
 export { OFFICIAL_CUA_PROVIDER_PACKAGE, installOfficialCuaResolution } from './upstream-family/official-cua.ts'

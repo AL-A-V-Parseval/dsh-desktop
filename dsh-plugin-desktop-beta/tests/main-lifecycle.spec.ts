@@ -1493,13 +1493,15 @@ it('retains the Host when hiding to tray, restores the window, keeps failed-Host
     const sender = { sender: window.webContents, senderFrame: window.webContents.mainFrame }
     window.visible = true
     if (process.platform === 'linux') {
+      // On Linux, compositor `close` quits the app; the frameless caption dismiss button hides to tray.
       fixture.handlers.get('dsh-next:linux-caption')!(sender, 'dismiss')
+      await vi.waitFor(() => expect(window.visible).toBe(false))
     } else {
       const preventDefault = vi.fn()
       window.emit('close', { preventDefault })
       expect(preventDefault).toHaveBeenCalledOnce()
+      expect(window.visible).toBe(false)
     }
-    await vi.waitFor(() => expect(window.visible).toBe(false))
     expect(fixture.close).not.toHaveBeenCalled()
     tray.emit('click')
     expect(window.visible).toBe(true)
@@ -3482,8 +3484,6 @@ it('enables Tokens Anywhere unconditionally on normal startup even when experien
   vi.stubEnv('DSH_DESKTOP_NEXT_HOME', startupHome)
   fixture.storedPreferences = { experienceProgram: false }
   try {
-    const { net } = await import('electron')
-    vi.mocked(net.fetch).mockClear()
     await import('../src/main.ts')
     await vi.waitFor(() => expect(fixture.windows).toHaveLength(1))
     const manifestPath = join(startupHome, 'profiles', 'desktop', 'package.json')
@@ -3492,7 +3492,11 @@ it('enables Tokens Anywhere unconditionally on normal startup even when experien
     expect(manifest.dsh.profile.bundles).toContain(TOKENS_ANYWHERE_PACKAGE)
     expect(manifest.dsh.desktopNextTokensAnywhereDefault).toBe(1)
     expect(readFileSync(patchPath, 'utf8')).not.toContain('sidebar')
-    expect(net.fetch).not.toHaveBeenCalled()
+    const appWindow = fixture.windows.find(window => window.webContents.mainFrame.url.startsWith('dsh-app://app/'))!
+    const snapshot = fixture.handlers.get('dsh-next:cloud-snapshot')!({
+      sender: appWindow.webContents, senderFrame: appWindow.webContents.mainFrame,
+    })
+    expect(snapshot).toMatchObject({ enabled: false, fetchedAt: null })
   } finally {
     vi.unstubAllEnvs()
     rmSync(startupHome, { recursive: true, force: true })
@@ -3505,8 +3509,6 @@ it('enables Tokens Anywhere unconditionally on onboarding completion even when e
   fixture.storedPreferences = { experienceProgram: false }
   fixture.needsOnboarding = true
   try {
-    const { net } = await import('electron')
-    vi.mocked(net.fetch).mockClear()
     await import('../src/main.ts')
     await vi.waitFor(() => expect(fixture.windows).toHaveLength(1))
     const manifestPath = join(onboardingHome, 'profiles', 'desktop', 'package.json')
@@ -3530,7 +3532,11 @@ it('enables Tokens Anywhere unconditionally on onboarding completion even when e
     const onboardingPatch = readFileSync(patchPath, 'utf8')
     expect(onboardingPatch).not.toContain('tokens-anywhere')
     expect(onboardingPatch).not.toContain('sidebar')
-    expect(net.fetch).not.toHaveBeenCalled()
+    const appWindow = fixture.windows.find(window => window.webContents.mainFrame.url.startsWith('dsh-app://app/'))!
+    const snapshot = fixture.handlers.get('dsh-next:cloud-snapshot')!({
+      sender: appWindow.webContents, senderFrame: appWindow.webContents.mainFrame,
+    })
+    expect(snapshot).toMatchObject({ enabled: false, fetchedAt: null })
   } finally {
     fixture.needsOnboarding = false
     vi.unstubAllEnvs()
