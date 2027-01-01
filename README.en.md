@@ -31,7 +31,7 @@ DSH Desktop integrates the official Web UI, Host service, and plugin system of [
 
 This fork is **Linux-focused**: it maintains Linux releases and compatibility fixes while following upstream's cross-platform improvements, retaining this fork's Stable release and data-compatibility policy.
 
-- Merged upstream snapshot: `7943814866`; source version `2.0.31-next-linux.1`
+- Merged upstream snapshot: `7943814866`; source version `2.0.31-next-linux.2`
 - Source runtimes: Linux Stable workspace `dsh-desktop-next/` uses `0.4.0-rc.1`, Beta uses `0.4.0-alpha.1`, and the legacy workspace retains `0.2.1-rc.3`. Pins live in [`upstream.json`](upstream.json); Linux release boundaries are defined by [`linux-release-policy.json`](linux-release-policy.json)
 - Target platform: **Linux x64**
 - Artifacts: an AppImage, a portable archive (tar.gz) and a Debian/Ubuntu package (.deb). `SHA256SUMS` ships alongside them, and the `.deb` also carries an internal `debsigs` signature

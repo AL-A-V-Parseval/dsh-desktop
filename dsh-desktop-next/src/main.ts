@@ -944,10 +944,10 @@ function show(window: BrowserWindow, secondLaunch = false): void {
   }
   window.show(); window.focus()
 }
-function dismissLinuxWindow(window: BrowserWindow): void {
+function dismissLinuxWindow(window: BrowserWindow, withoutTray = (): void => window.minimize()): void {
   if (quitting || displayless || window.isDestroyed()) return
   persistMainWindowState(window)
-  if (!runtime.preferences.closeToTray) { window.minimize(); return }
+  if (!runtime.preferences.closeToTray) { withoutTray(); return }
   if (pendingLinuxCloses.has(window)) return
   const request = Symbol()
   pendingLinuxCloses.set(window, request)
@@ -960,8 +960,8 @@ function dismissLinuxWindow(window: BrowserWindow): void {
     if (pendingLinuxCloses.get(window) !== request) return
     pendingLinuxCloses.delete(window)
     if (quitting || window.isDestroyed()) return
-    if (registered) windowHide.hide(window)
-    else window.minimize()
+    if (registered && runtime.preferences.closeToTray) windowHide.hide(window)
+    else withoutTray()
   })()
 }
 
@@ -1113,8 +1113,9 @@ function createWindow(preload: string, primary = false): BrowserWindow {
     })
     if (process.platform === 'linux') {
       window.on('close', event => {
-        persistMainWindowState(window)
-        if (!quitting) { event.preventDefault(); app.quit() }
+        if (quitting) return
+        event.preventDefault()
+        dismissLinuxWindow(window, () => app.quit())
       })
       const sendMaximized = (): void => {
         if (!window.isDestroyed()) window.webContents.send(IPC.linuxMaximized, window.isMaximized())

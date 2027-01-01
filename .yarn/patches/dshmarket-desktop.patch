@@ -1,8 +1,8 @@
 diff --git a/client/client.js b/client/client.js
-index ec10f31..3e31264 100644
+index 12a5182..1ef603c 100644
 --- a/client/client.js
 +++ b/client/client.js
-@@ -18380,7 +18380,7 @@ window.__ModuleLoader__.load({ id: "dshmarket", factory: (require) => {
+@@ -18464,7 +18464,7 @@ window.__ModuleLoader__.load({ id: "dshmarket", factory: (require) => {
  					return next;
  				});
  			}, []);
@@ -11,7 +11,7 @@ index ec10f31..3e31264 100644
  			const updatableNames = Object.keys(installed).filter((name) => name !== selfName && !effectiveDisabledSet.has(name) && isPluginUpdatable(name, String(installed[name]), updates[name], updatedNames));
  			const batchUpdatableNames = updatableNames.filter((name) => updates[name]?.restoreRequired !== true);
  			const ignoredUpdateSet = (0, react.useMemo)(() => new Set(ignoredUpdateNames), [ignoredUpdateNames]);
-@@ -21952,7 +21952,7 @@ window.__ModuleLoader__.load({ id: "dshmarket", factory: (require) => {
+@@ -22077,7 +22077,7 @@ window.__ModuleLoader__.load({ id: "dshmarket", factory: (require) => {
  			const heldMarketVersion = marketUpdateStatus?.heldUpdate;
  			const showMarketWait = typeof heldMarketVersion?.latest === "string" && heldMarketVersion.latest !== "" && heldMarketVersion.latest !== eligibleMarketVersion && !updatedNames.includes(selfName) && !quietUpdateSet.has(selfName);
  			const marketOffer = (() => {
@@ -21,10 +21,25 @@ index ec10f31..3e31264 100644
  				if (!status || !status.updateAvailable || updatedNames.includes(self) || quietUpdateSet.has(self)) return null;
  				return {
 diff --git a/lib/routes.js b/lib/routes.js
-index bb246d8..1b07dc7 100644
+index c17d6eb..154e018 100644
 --- a/lib/routes.js
 +++ b/lib/routes.js
-@@ -2647,6 +2647,39 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
+@@ -799,11 +799,12 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
+                 if (row.update !== undefined || row.updatable === true)
+                     continue;
+                 const name = typeof row.name === 'string' ? row.name.trim() : '';
+-                if (name === '')
++                // Desktop can preserve and roll back Profile copies of the market itself.
++                if (name === '' || SELF_NAMES.has(name))
+                     continue;
+                 const version = typeof row.version === 'string' && row.version.trim() !== ''
+                     ? row.version.trim()
+-                    : SELF_NAMES.has(name) ? marketVersion() : null;
++                    : null;
+                 provided.set(name, { version });
+             }
+         }
+@@ -2706,6 +2707,39 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
          return { ok: true, detail: null };
      }
      async function executeUpdateRollback(name, manifestBefore, source, preserveProfilePolicy = false) {
@@ -64,7 +79,7 @@ index bb246d8..1b07dc7 100644
          if (source.kind === 'npm') {
              return rollbackNpmBuild(name, manifestBefore, source.beforeVersion, source.lockfileBefore, preserveProfilePolicy);
          }
-@@ -3385,7 +3418,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
+@@ -3454,7 +3488,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
          // unreleased work.
          const channel = activeChannel();
          const installed = readInstalled(config.profile, activeProfileDir);
@@ -73,7 +88,7 @@ index bb246d8..1b07dc7 100644
              .filter(name => SELF_NAMES.has(name))
              .map(name => [name, channel]));
          const onlineSourceFor = new Map();
-@@ -3557,6 +3590,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
+@@ -3631,6 +3665,10 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                  evidence,
              ]);
          }
@@ -84,20 +99,21 @@ index bb246d8..1b07dc7 100644
          const inventory = {
              context: JSON.stringify([activeProfileDir, activeChannel(), config.region, marketState.githubProxy, runtime.version, runtime.coreNames]),
              packages,
-@@ -3633,20 +3670,20 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
+@@ -3707,22 +3745,21 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
          preferences: () => readNotificationLocalState().preferences,
          check: async (force) => {
              const installed = readInstalled(config.profile, activeProfileDir);
-+            // DSH Desktop bundles the market outside the Profile; check it like an installed plugin.
 +            installed.dshmarket ??= marketVersion();
              if (Object.keys(installed).length === 0)
                  return { updates: {} };
              const { channelFor, onlineSourceFor, catalogNpmByRepo, releaseSources, sourceMigrationFor, lookupFailed } = await updateCheckInputs();
              const runtime = dshHostInfo();
 -            const selfBundled = selfBundledByHost();
+             const hostProvided = await hostProvidedBundles();
              const checked = await checkUpdates(config.profile, force, activeProfileDir, channelFor, onlineSourceFor, catalogNpmByRepo, {
                  holdYoungReleases: config.desktopHost === true, releaseSources,
 -                ...(selfBundled ? { hostBundledSelf: { runningVersion: marketVersion() } } : {}),
+                 ...(hostProvided.size > 0 ? { hostProvidedBundles: hostProvided } : {}),
                  ...(runtime?.version == null ? {} : { hostCompatibility: {
                          version: runtime.version,
                          packages: corePackageNames(runtime.directory ?? null),
@@ -108,7 +124,7 @@ index bb246d8..1b07dc7 100644
              const updates = {};
              for (const [name, status] of Object.entries(checked)) {
                  const sourceMigration = sourceMigrationFor.get(name);
-@@ -6818,9 +6855,9 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
+@@ -6917,9 +6954,9 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                      restartReachable: restartReachableFrom(request),
                      // Same door, one notch wider for the desktop proxy (#903): the
                      // card hides a remove button that could only ever answer 403.
@@ -121,7 +137,7 @@ index bb246d8..1b07dc7 100644
                      // Whether POST /dsh-market/reload-self can swap a newer build of the
                      // market in without restarting DSH. The page that has just loaded a
                      // newer client than this server reads it to choose between "reload
-@@ -7369,7 +7406,11 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
+@@ -7473,7 +7510,11 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                              });
                              return;
                          }
@@ -134,7 +150,7 @@ index bb246d8..1b07dc7 100644
                          if (spec === undefined || INBOX_BUNDLES.has(name)) {
                              sendJson(response, 400, { error: 'plugin is not installed' });
                              return;
-@@ -7380,13 +7421,6 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
+@@ -7484,13 +7525,6 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                              sendJson(response, 403, { error: '你的组织已关闭插件市场自更新 / your organization has disabled plugin market self-updates' });
                              return;
                          }
@@ -145,10 +161,10 @@ index bb246d8..1b07dc7 100644
 -                            });
 -                            return;
 -                        }
-                         if (policy.allow !== null && policy.allow.length === 0) {
-                             logEvent('warn', 'update-rejected', `${name}: not allowed by policy`);
-                             sendJson(response, 403, { error: '你的组织不允许更新这个插件 / your organization does not allow updating this plugin' });
-@@ -7610,7 +7644,8 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
+                         const hostProvided = (await hostProvidedBundles()).get(name);
+                         if (hostProvided !== undefined) {
+                             const versionZh = hostProvided.version === null ? '' : `（当前 ${hostProvided.version}）`;
+@@ -7724,7 +7758,8 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                          // Desktop boundary; it is what turns a silent skip into a
                          // failure with a name.
                          if (usesNpmUpdateTarget) {
@@ -158,7 +174,7 @@ index bb246d8..1b07dc7 100644
                              if (compatVersion !== null && orgPin !== undefined && compatVersion !== orgPin) {
                                  const cmpPin = compareVersions(compatVersion, orgPin);
                                  if (cmpPin === null || cmpPin > 0) {
-@@ -7895,7 +7930,8 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
+@@ -8009,7 +8044,8 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                          // one needs a refresh, not a restart.
                          const wasLive = verifyActivation(config.profile, name, liveNames(), activeProfileDir, disabled.has(name)).state === 'live'
                              && hasHostHalf(config.profile, name, activeProfileDir);
@@ -168,7 +184,7 @@ index bb246d8..1b07dc7 100644
                          // #874: on DSH Desktop a generation-managed plugin is materialised
                          // by the host and its `dependencies` entry is suspended while pnpm
                          // runs, so the profile lockfile never records it. Read here, before
-@@ -8015,6 +8051,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
+@@ -8129,6 +8165,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                          // well as after.
                          const bundlesBefore = brokenClientBundles(config.profile, activeProfileDir);
                          const manifestBefore = manifestCapture.snapshot;
@@ -176,7 +192,7 @@ index bb246d8..1b07dc7 100644
                          const lockfileCapture = captureProfileLockfile();
                          const previousVersionZh = beforeVersion === null ? '更新前版本未知' : `更新前版本为 v${beforeVersion}`;
                          const previousVersionEn = beforeVersion === null ? 'the previous version is unknown' : `the previous version was v${beforeVersion}`;
-@@ -8022,7 +8059,9 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
+@@ -8136,7 +8173,9 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                              ? { available: true, source: { kind: 'manifest' } }
                              : !lockfileCapture.ok
                                  ? { available: false, detail: lockfileCapture.detail }
@@ -187,7 +203,7 @@ index bb246d8..1b07dc7 100644
                                      ? hasGitSubpath && (repoKey === null || gitRollbackTarget === null || !supportsExactRollbackTarget(gitRollbackTarget))
                                          ? {
                                              available: false,
-@@ -8389,7 +8428,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
+@@ -8503,7 +8542,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                              // `restoreProfileManifest` above had ALREADY put the declaration
                              // back. The next start failed composition, which is the exact
                              // failure this branch exists to prevent.
@@ -196,7 +212,7 @@ index bb246d8..1b07dc7 100644
                                  const incomplete = 'the previous build is incomplete (package.json or its entry file is missing)';
                                  return {
                                      ok: false,
-@@ -8548,7 +8587,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
+@@ -8662,7 +8701,7 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                          // ran. The question it asks does not depend on how the run ended —
                          // can this package still load? — so ask it here too. A cancel that
                          // left the previous build intact (the common case) is untouched.
@@ -205,7 +221,7 @@ index bb246d8..1b07dc7 100644
                              const kept = keepLockedBuild();
                              if (kept.missingEntry) {
                                  dropBrokenDeclaration('the update was cancelled while pnpm was replacing the directory, and the previous build is incomplete', 'incomplete-build-cancelled');
-@@ -8710,14 +8749,16 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
+@@ -8824,14 +8863,16 @@ export function mountMarketRoutes(host, config, commandRuntime, agentsLookup, ho
                          if (ok) {
                              const stack = readBundleStack(activeProfileDir, config.dshInstallDir);
                              const trial = trialValidate(activeProfileDir, stack.community, hostAnchorOption);
@@ -225,7 +241,7 @@ index bb246d8..1b07dc7 100644
                                      ? 'the composition would not boot'
                                      : `${firstIssue.layer}: ${firstIssue.message}`;
 diff --git a/lib/updates.js b/lib/updates.js
-index c466da6..491ebb9 100644
+index 45c7840..1ab04d8 100644
 --- a/lib/updates.js
 +++ b/lib/updates.js
 @@ -886,7 +886,7 @@ catalogNpmByRepo = new Map(),
@@ -237,10 +253,10 @@ index c466da6..491ebb9 100644
      const activeProfileDir = profileDir(profile, explicitDir);
      const installed = readInstalled(profile, activeProfileDir);
      const lockCommits = readLockCommits(profile, activeProfileDir);
-@@ -899,15 +899,21 @@ options = {}) {
-     // the stable verdict for the rest of the TTL — reading as "the setting did
-     // nothing".
-     const cacheKey = `${activeProfileDir}\u0000${options.holdYoungReleases === true ? 'hold' : 'any'}\u0000${selfUpdateAllowed ? 'self' : 'noself'}\u0000${options.hostBundledSelf?.runningVersion ?? ''}\u0000${[...channelFor].map(([n, c]) => `${n}:${c}`).sort().join(',')}\u0000${[...onlineSourceFor].map(([n, s]) => `${n}:${s}`).sort().join(',')}\u0000${[...catalogNpmByRepo].map(([n, s]) => `${n}:${s}`).sort().join(',')}\u0000${options.holdYoungReleases === true ? profilePolicyFingerprint(activeProfileDir) : ''}` + JSON.stringify([...(options.releaseSources ?? [])]) + installedIdentity + JSON.stringify([...lockCommits].sort())
+@@ -902,15 +902,21 @@ options = {}) {
+         ? ''
+         : JSON.stringify([...options.hostProvidedBundles].sort(([a], [b]) => a.localeCompare(b)));
+     const cacheKey = `${activeProfileDir}\u0000${options.holdYoungReleases === true ? 'hold' : 'any'}\u0000${selfUpdateAllowed ? 'self' : 'noself'}\u0000${options.hostBundledSelf?.runningVersion ?? ''}\u0000${hostProvidedKey}\u0000${[...channelFor].map(([n, c]) => `${n}:${c}`).sort().join(',')}\u0000${[...onlineSourceFor].map(([n, s]) => `${n}:${s}`).sort().join(',')}\u0000${[...catalogNpmByRepo].map(([n, s]) => `${n}:${s}`).sort().join(',')}\u0000${options.holdYoungReleases === true ? profilePolicyFingerprint(activeProfileDir) : ''}` + JSON.stringify([...(options.releaseSources ?? [])]) + installedIdentity + JSON.stringify([...lockCommits].sort())
 -        + JSON.stringify(options.hostCompatibility === undefined ? null : [options.hostCompatibility.version, [...options.hostCompatibility.packages].sort()]);
 +        + JSON.stringify(options.hostCompatibility === undefined ? null : [options.hostCompatibility.version, [...options.hostCompatibility.packages].sort()]) + "\u0000" + JSON.stringify([...hostProvidedNpmVersions]);
      if (!force && updatesCache?.key === cacheKey && Date.now() < updatesCache.recheckAt) {

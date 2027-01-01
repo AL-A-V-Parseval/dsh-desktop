@@ -3566,7 +3566,7 @@ it('shows a native error box and exits cleanly when electron-user-data cannot be
   }
 })
 
-it('aligns Linux frameless caption controls, popup menus, tray-aware dismiss, and compositor close separation', async () => {
+it('keeps Linux caption dismiss and compositor close tray-aware', async () => {
   const home = mkdtempSync(join(tmpdir(), 'next-linux-align-'))
   vi.stubEnv('DSH_DESKTOP_NEXT_HOME', home)
   const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
@@ -3631,11 +3631,20 @@ it('aligns Linux frameless caption controls, popup menus, tray-aware dismiss, an
     expect(window.hide).toHaveBeenCalledTimes(1)
     expect(app.quit).not.toHaveBeenCalled()
 
-    // Compositor close request (Alt+F4 / Dock Quit) quits instead of hiding.
+    // Niri's Super+Q sends this compositor close event.
+    fixture.linuxTrayItem = true
+    window.visible = true
     const preventDefault = vi.fn()
     window.emit('close', { preventDefault })
     expect(preventDefault).toHaveBeenCalledOnce()
-    expect(app.quit).toHaveBeenCalledOnce()
+    expect(app.quit).not.toHaveBeenCalled()
+    await vi.waitFor(() => expect(window.hide).toHaveBeenCalledTimes(2))
+
+    fixture.trays[0].emit('click')
+    expect(window.visible).toBe(true)
+    fixture.linuxTrayItem = false
+    window.emit('close', { preventDefault })
+    await vi.waitFor(() => expect(app.quit).toHaveBeenCalled())
   } finally {
     Object.defineProperty(process, 'platform', platform)
     vi.unstubAllEnvs()
